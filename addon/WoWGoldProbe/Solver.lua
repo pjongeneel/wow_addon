@@ -225,7 +225,7 @@ function G.solve(books,sell,offers,opt,tick)
                     if x[6] then lot.estimatedShop=true end
                 end
                 lot.payoutSource=opt.sources and opt.sources[id] or "catalog"
-                lot.verifiedInputs=lot.payoutSource=="client" and not lot.estimatedYield and not lot.estimatedShop
+                lot.verifiedInputs=(lot.payoutSource=="client" or lot.payoutSource=="bundled") and not lot.estimatedYield and not lot.estimatedShop
             end
         end
         result[#result+1]=group

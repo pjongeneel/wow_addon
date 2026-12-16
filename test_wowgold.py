@@ -10,6 +10,7 @@ from unittest.mock import patch
 import zipfile
 
 from build_catalog import sell_prices
+import build_vendor_prices
 from engine import Model, Supply, coins, money, solve
 from market import Feed, check_market, check_book, dump, read
 import package_addon
@@ -114,6 +115,53 @@ class ReferenceData(unittest.TestCase):
         for value in (-1, True, 1.25, "100"):
             with self.assertRaises(ValueError):
                 sell_prices({"items":[dict(id=4, sell=value)]}, catalog)
+
+    def test_numeric_bundle_is_build_bound_and_private(self):
+        saved = """
+        ["build"] = "71427",
+        ["S:510"] = "9|190000|71427",
+        ["S:511"] = "0|1000|71427",
+        ["S:512"] = "44|190000|71428",
+        ["S:513"] = "32|200001|71427",
+        ["B:915"] = "99|10|190000|71427",
+        ["S:514"] = "22|190000|71427", unexpected()
+        ["S:0"] = "1|190000|71427",
+        ["character"] = "Private",
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"VendorPrices.lua"
+            self.assertEqual(build_vendor_prices.export(saved,path,200000), (71427,{510:9,511:0}))
+            original = path.read_bytes()
+            for forbidden in (b"Private", b"190000", b"unexpected", b"915", b"514"):
+                self.assertNotIn(forbidden, original)
+            self.assertEqual(probe.vendor_bundle(71427,path), {510:9,511:0})
+            self.assertFalse(probe.vendor_bundle(71428,path))
+            build_vendor_prices.export(saved,path,200000)
+            self.assertEqual(original, path.read_bytes())
+            with self.assertRaises(ValueError):
+                build_vendor_prices.export('["build"] = "71427",',path,200000)
+            self.assertEqual(original,path.read_bytes())
+            fresh = '["build"] = "71427",\n["S:510"] = "21|190000|71427",'
+            self.assertEqual(build_vendor_prices.export(fresh,path,200000)[1], {510:21,511:0})
+            self.assertEqual(build_vendor_prices.export(fresh.replace("71427","71428"),path,200000)[1], {510:21})
+
+    def test_old_same_build_sells_survive_but_offers_expire(self):
+        saved = '["build"] = "71427",\n["S:15"] = "5|1|71427",\n["B:17"] = "8|1|1|71427",'
+        checks,offers = probe.parse(saved,200000,3600,keep_sells=True)
+        self.assertEqual(checks["15"]["copper"], 5)
+        self.assertFalse(offers)
+        self.assertEqual(run(setup({15:[(2,3)]},{15:4},checks=checks))[0]["profit"],9)
+        bundle = {"15":dict(copper=0,timestamp=0,source="bundled",build=71427)}
+        self.assertEqual(run(setup({15:[(2,3)]},{15:4},checks=bundle)), [])
+
+    def test_local_payout_wins_over_matching_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"WoWGoldProbe.lua"
+            path.write_text('["build"] = "71427",\n["S:15"] = "0|1|71427",')
+            with patch("probe.saved_file", return_value=path), patch("probe.vendor_bundle",return_value={15:10,16:55}):
+                checks = probe.read_probe(dict(verification_hours=48))[0]
+            self.assertEqual(checks["15"]["copper"],0)
+            self.assertEqual(checks["16"]["source"],"bundled")
 
     def test_output_ranges_from_saved_build(self):
         text = """

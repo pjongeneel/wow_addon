@@ -82,6 +82,9 @@ local function login(reload)
         if file then assert(loadfile(root..file))("WoWGoldProbe",G) end
     end
     assert(#G.routes>1000)
+    -- Isolate foreground scan checks from automatic catalog initialization.
+    WoWGoldProbeDB=WoWGoldProbeDB or {}
+    WoWGoldProbeDB.vendors={paused=true}
     event("PLAYER_LOGIN")
     event("PLAYER_ENTERING_WORLD",not reload,reload)
     drain()

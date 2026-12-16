@@ -34,7 +34,7 @@ local function check(plan)
         print("WoWGold: expired plan. Use /wgscan at the Alliance AH.")
         return false
     end
-    local sell=data.savedSell(plan.item)
+    local sell=data.sell(plan.item)
     if sell==nil or sell~=plan.sell then
         print("WoWGold: NPC payout missing or changed. Use /wgverify before shopping.")
         return false
@@ -56,6 +56,7 @@ function data.grade(lot)
     if lot.estimatedYield then return "Est. yield" end
     if lot.estimatedShop then return "Est. shop" end
     if not lot.verifiedInputs then return "Est. NPC" end
+    if lot.payoutSource=="bundled" then return "Bundled NPC" end
     return lot.variable and "Client min" or "Client NPC"
 end
 
@@ -84,7 +85,7 @@ function data.comparison(lot)
     end
     if total==0 then return end
     local result={total=total,matched=matched,blocked=blocked}
-    local payout=data.savedSell(lot.item)
+    local payout=data.sell(lot.item)
     if payout~=nil and payout~=lot.sell then
         result.changed=true
         return result
@@ -123,7 +124,7 @@ local function part(x,lot)
 end
 function data.printPlan(plan)
     if stale() then print("WoWGold: expired plan. Use /wgscan.") return end
-    local payout=data.savedSell(plan.item)
+    local payout=data.sell(plan.item)
     if payout~=nil and payout~=plan.sell then
         print("WoWGold: NPC payout changed. Recalculate before shopping.")
         return

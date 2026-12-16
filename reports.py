@@ -22,7 +22,7 @@ def yield_text(step):
 
 
 def grade(r):
-    source = "client or manual" if r["checked"] else "feed only"
+    source = "bundled client" if r.get("bundled") else "client or manual" if r["checked"] else "feed only"
     if r["conflict"]:
         source += ", payout conflict"
     basis = "estimated depth" if r["approx"] else "quoted levels"
@@ -56,7 +56,7 @@ def console(info, rows, limit):
     if info["stale"]:
         print("STALE SNAPSHOT. Research only. Check live quotes.")
     print(f'{info["items"]:,} market rows | {info["recipes"]:,} eligible recipe records | '
-          f'{info["books"]} detailed books | {info["checked"]} local payouts')
+          f'{info["books"]} detailed books | {info["checked"]} checked payouts')
     print(f'Minimum {coins(o["minimum"])} | Preferred {coins(o["preferred"])} | '
           f'Budget {coins(o["budget"]) if o["budget"] is not None else "uncapped"} per batch')
     print("Projections only. Recheck vendor values, yields, recipe access and full AH totals.")
@@ -139,7 +139,7 @@ def csv_text(info, rows):
             attrs = [info["when"],info["market"],lot["item"],lot["name"],lot["profession"],
                      lot["recipe"],kind,lot["runs"],lot["units"],lot["spent"],lot["sell"],
                      lot["payout"],lot["profit"],lot["profit"]>=info["options"]["minimum"],
-                     "local" if lot["checked"] else "feed","estimated" if lot["approx"] else "quoted",
+                     "bundled" if lot.get("bundled") else "local" if lot["checked"] else "feed","estimated" if lot["approx"] else "quoted",
                      " | ".join(detail(lot)), " | ".join(f'{s["crafts"]} x {s["name"]} {yield_text(s)}' for s in lot["steps"]), grade(lot)]
             out.writerow(["'"+x if isinstance(x,str) and x.lstrip().startswith(("=","+","-","@")) else x for x in attrs])
     return "\ufeff"+stream.getvalue()
@@ -217,7 +217,7 @@ def dashboard(info,rows):
         notes.append("Stale snapshot. Refresh before relying on these numbers.")
     alerts = "".join(f'<p class="warning">{esc(msg)}</p>' for msg in notes)
     mode = {"direct":"Direct sales","craft":"Crafting","all":"Direct sales and crafting"}[opts["mode"]]
-    filters = esc(str(opts["prof"] or mode))+" · "+("Local payouts only" if opts["verified"] else "All payout sources")
+    filters = esc(str(opts["prof"] or mode))+" · "+("Checked payouts only" if opts["verified"] else "All payout sources")
     budget = coins(opts["budget"]) if opts["budget"] is not None else "Uncapped"
     return (ROOT/"report_template.html").read_text(encoding="utf-8").replace("<!--BODY-->",f'''
     <header><div class="overline">WoWGold &nbsp; / &nbsp; US Normal · Alliance</div>
@@ -229,8 +229,8 @@ def dashboard(info,rows):
     Expand a row for the shopping list, smallest qualifying batch and largest modeled profit. Plans can compete for the same supplies.</p>
     {"".join(parts)}
     <details class="extra"><summary>Price checks required · {len(info["holds"])}</summary><ul>{holds}</ul></details>
-    <footer>{info["items"]:,} market items · {info["recipes"]:,} eligible recipes · {info["books"]} detailed books · {info["checked"]} locally checked payouts
-    <p>Up to {opts["maximum"]:,} final crafts or units per plan. Profession access and time are unpriced. A local payout check covers the NPC value only. Each lot uses its own best available sourcing route.</p>
+    <footer>{info["items"]:,} market items · {info["recipes"]:,} eligible recipes · {info["books"]} detailed books · {info["checked"]} checked payouts
+    <p>Up to {opts["maximum"]:,} final crafts or units per plan. Profession access and time are unpriced. A payout check covers the NPC value only. Each lot uses its own best available sourcing route.</p>
     <p>Data from <a href="{LINK}">auctionhouse.tk.gg</a>, derived from Blizzard’s Battle.net API. Independent local analysis.</p></footer>''')
 
 

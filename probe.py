@@ -37,7 +37,7 @@ RECORD = re.compile(r'^\s*\["([BS]):(\d+)"\]\s*=\s*"(\d+(?:\|\d+){2,3})",?\s*$')
 BUILD = re.compile(r'^\s*\["build"\]\s*=\s*"(\d+)",?\s*$', re.M)
 
 
-def parse(text, now, ttl):
+def parse(text, now, ttl, *, keep_sells=False):
     checks, offers = {}, {}
     build = BUILD.search(text)
     if not build:
@@ -51,7 +51,9 @@ def parse(text, now, ttl):
         if len(values) != (3 if kind=="S" else 4):
             continue
         price, ts, version = values[0], values[-2], values[-1]
-        if version != int(build[1]) or not 0 <= now-ts <= ttl:
+        if version != int(build[1]) or not 0 < ts <= now or not 0 < int(item) < 2**31 or price >= 2**53:
+            continue
+        if now-ts > ttl and not (keep_sells and kind=="S"):
             continue
         if kind == "S":
             checks[item] = dict(copper=price,timestamp=ts,source="client",build=version)
@@ -89,12 +91,28 @@ def parse_yields(text):
     return result
 
 
+def vendor_bundle(build, path=SOURCE/"VendorPrices.lua"):
+    """Read the generated numeric table only for a matching client build."""
+    if not path.is_file():
+        return {}
+    text = path.read_text(encoding="utf-8-sig")
+    if not re.search(rf'^G\.vendorBuild = "{int(build)}"$',text,re.M):
+        return {}
+    return {int(k): int(price) for k,price in re.findall(r"^\[(\d+)\]=(\d+),$",text,re.M)
+            if 0 < int(k) < 2**31 and int(price) < 2**53}
+
+
 def read_probe(cfg):
     f = saved_file()
     if not f:
         return {}, {}, [], {}
     data = f.read_text(encoding="utf-8-sig")
-    checks, offers = parse(data, time.time(), cfg["verification_hours"]*3600)
+    checks, offers = parse(data, time.time(), cfg["verification_hours"]*3600, keep_sells=True)
+    match = BUILD.search(data)
+    if match:
+        build = int(match[1])
+        for item,price in vendor_bundle(build).items():
+            checks.setdefault(str(item),dict(copper=price,timestamp=0,source="bundled",build=build))
     return checks, offers, activity(data), parse_yields(data)
 
 

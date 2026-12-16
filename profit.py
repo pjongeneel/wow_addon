@@ -35,7 +35,7 @@ def arguments(argv):
         p.add_argument("--expenses",help="Fixed expense per batch, e.g. 10s")
         p.add_argument("--books",type=int,help="Depth lookups for the highest-priority items (0-30)")
         p.add_argument("--limit",type=int,default=10,help="Number of console results")
-        p.add_argument("--verified-only",action="store_true",help="Only fresh locally checked NPC payouts")
+        p.add_argument("--verified-only",action="store_true",help="Require a client, same-build bundled or recent manual payout")
         p.add_argument("--offline",action="store_true",help="Never contact the data service")
     p = commands.add_parser("verify",help="Record a manually confirmed NPC sell price per unit")
     p.add_argument("id",type=int)

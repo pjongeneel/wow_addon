@@ -216,16 +216,16 @@ end
 -- No item requests during a restore or ordinary recalculation.
 local function payouts(wanted,tick)
     local quotes,sources={},{}
-    local c={total=0,client=0,catalog=0,conflicts=0,held=0,missing=0,zero=0}
+    local c={total=0,client=0,bundled=0,catalog=0,conflicts=0,held=0,missing=0,zero=0}
     for id in pairs(wanted) do
         c.total=c.total+1
-        local ref,price=G.vendor[id],G.savedSell(id)
+        local ref,price,origin=G.vendor[id],G.sell(id)
         if price~=nil then
-            c.client=c.client+1
+            c[origin]=c[origin]+1
             if ref~=nil and ref~=price then
                 c.conflicts=c.conflicts+1
                 sources[id]="conflict"
-            else sources[id]="client" end
+            else sources[id]=origin end
         elseif G.hold[id] then
             c.held=c.held+1
             sources[id]="held"
@@ -241,8 +241,8 @@ local function payouts(wanted,tick)
         elseif price then quotes[id]=price end
         tick()
     end
-    G.coverageText=string.format("NPC %d/%d   %d client   %d catalog   %d zero   %d conflicts   %d held   %d missing",
-        c.client+c.catalog,c.total,c.client,c.catalog,c.zero,c.conflicts,c.held,c.missing)
+    G.coverageText=string.format("NPC %d/%d   %d local   %d bundled   %d catalog   %d zero   %d conflicts   %d held   %d missing",
+        c.client+c.bundled+c.catalog,c.total,c.client,c.bundled,c.catalog,c.zero,c.conflicts,c.held,c.missing)
     G.coverage,G.sources=c,sources
     return quotes,sources
 end
@@ -313,7 +313,10 @@ local function priceAndRank(tick,restoreView,checkNew)
     elseif scope=="Learned" then opts.learned=WoWGoldCharacter.known
     elseif scope~="All" then opts.prof=scope opts.craftsOnly=true end
     local wanted={}
-    if not opts.craftsOnly then for id in pairs(G.books) do wanted[id]=true end end
+    for id in pairs(G.books) do
+        G.discoverVendor(id)
+        if not opts.craftsOnly then wanted[id]=true end
+    end
     if not opts.directOnly then
         for rid,r in pairs(G.recipes) do
             local id=r[1]

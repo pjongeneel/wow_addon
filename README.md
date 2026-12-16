@@ -38,9 +38,21 @@ python3 profit.py install-probe
 7. Buy only the batch you approve. Collect purchases from the mailbox. Follow the craft steps from top to bottom, check the actual output of a small test craft, and use the normal merchant window to sell. Keep equipment unequipped and undamaged if that matters to its sell price.
 8. Leave the report open or type `/wg` again after leaving the AH. The most recent completed scan survives `/reload` and logout on this character for up to two hours from the original scan.
 
+### Building the vendor database
+
+**Version 0.5.0 starts checking NPC sell prices on login.** No auction house or merchant needs to be open. You can close the panel and play while the check runs. Open `/wg` to see the percentage complete, remaining items, differences from the public catalog and failed lookups. The counter covers the whole database. The NPC coverage line above it covers only candidates in the current scan and scope.
+
+The add-on uses your same-build client prices first, then same-build client prices shipped in [VendorPrices.lua](addon/WoWGoldProbe/VendorPrices.lua). It falls back to public estimates for eligible unchecked items. A confirmed zero payout always wins. A client price that differs from the catalog is used with a warning. Actual sale amounts may depend on the exact item and its condition.
+
+The worker skips completed IDs, picks up new items seen in auctions and checks up to eight IDs per 0.1-second tick with at most 32 outstanding background lookups. It yields to foreground scan work and combat. After three unsuccessful attempts an item is marked failed for this pass. Use **Pause** or **Resume** to control the background work. **Reverify** starts a fresh pass over every known ID. To recheck just one item after a hotfix, use `/wgvendors 2589`.
+
+WoW writes local prices, pause state, discovered IDs and outstanding refresh requests on logout or `/reload`. A normal login resumes from those records. When the game build changes, the add-on rechecks old IDs and ignores stale bundled values. Updating the add-on alone keeps your checks. Completing the pass can rerank a recent saved snapshot without requesting new auctions or resetting its age.
+
+This database covers the amount an NPC pays you. Merchant purchase costs, pack sizes, discounts and recipe outputs still need their own checks.
+
 ### Testing an update with real auction data
 
-**Upgrading from 0.3.0 to 0.4.0 preserves a compatible scan.** A new add-on version does not expire it. If your last scan was on 0.2 or earlier, complete one `/wgscan` on the updated add-on because those versions only stored the auction prices in memory. Leave the panel open, copy your changed Lua files into the installed folder and run `/reload`. The panel should reopen, show **Saved scan** and keep the original scan age. WoWGold reruns the current calculator on the saved price levels and restores the selected item and lot size mode when still available. A normal login restores the data with the panel closed. Type `/wg` to see it.
+**Upgrading from 0.3.0 or 0.4.0 to 0.5.0 preserves a compatible scan.** A new add-on version does not expire it. If your last scan was on 0.2 or earlier, complete one `/wgscan` on the updated add-on because those versions only stored the auction prices in memory. Leave the panel open, copy your changed Lua files into the installed folder and run `/reload`. The panel should reopen, show **Saved scan** and keep the original scan age. WoWGold reruns the current calculator on the saved price levels and restores the selected item and lot size mode when still available. A normal login restores the data with the panel closed. Type `/wg` to see it.
 
 Only `/wgscan` and **Scan AH** request a new auction snapshot. Reload, `/wgrecalc`, **Recalculate** and changing scope reuse the auction tiers and saved NPC prices. They apply the current code, settings, money, learned yields and supplier visits. Use `/wgverify` to check new candidates or retry missing NPC values against the same scan, even away from the auctioneer. Neither reloading nor recalculating renews the timestamp or resets the scan cooldown.
 
@@ -62,6 +74,11 @@ Put any single command in a normal WoW macro and drag it to an action bar if you
 | `/wgnext` | Read out the next shopping line. It advances the list without purchasing anything. |
 | `/wgcheck` | Show coverage and status. Use `/wgcheck 2589` to inspect the client and catalog payouts for an item ID. |
 | `/wgverify` | Look up qualifying estimates, holds and missing payouts, then rerank. This uses the same AH scan and cooldown. |
+| `/wgvendors` | Report background progress, game build, local checks and bundled values. No scan required. |
+| `/wgvendors pause` or `/wgvendors resume` | Pause or resume background requests. Already requested items can finish. |
+| `/wgvendors retry` | Try incomplete lookups again, keeping all successful checks. |
+| `/wgvendors reverify` | Check every known ID again, including previously confirmed prices. |
+| `/wgvendors 2589` | Queue an individual item for a fresh client lookup. Inspect it with `/wgcheck 2589`. |
 
 The add-on sends a read-only full-scan request, reads item and merchant values, and observes supported game events. You still initiate purchases, crafting, collecting mail and selling. No key generator, client-control program or unattended trading loop is included.
 
@@ -70,7 +87,7 @@ The add-on sends a read-only full-scan request, reads item and merchant values, 
 - **Direct** means buying an item on the Alliance AH and selling it to an NPC. A lot can contain hundreds of units. Individual auctions can require many more clicks than a commodity purchase of equal size.
 - **Craft** means buying inputs, optionally crafting intermediates, and vendoring the output. One run means one final recipe execution. Intermediate work and multiple outputs appear separately.
 - **All** is for discovery. It assumes recipe access. **Learned** keeps direct sales and requires each crafting step’s output to have been observed in your own profession window. If two recipes share an output, the add-on needs a matching ingredient list to distinguish them. Some client builds or recipes may return incomplete data. Check training, specialization, tools, cooldowns and actual reagents yourself.
-- **NPC coverage** counts distinct outputs in scope. Client and catalog counts include known zero payouts. Conflicts are a subset of client checks. Held and missing items are excluded. Use `/wgcheck ITEM_ID` to see both values in copper denominations.
+- **NPC coverage** counts distinct outputs in scope. Local, bundled and public catalog counts include known zero payouts. Conflicts are a subset of the checked prices. Held and missing items are excluded. Use `/wgcheck ITEM_ID` to see both values in copper denominations.
 - **NPC estimate**, **yield estimate**, **yield disputed** and **shop estimate** identify unconfirmed inputs. **NPC conflict** uses the client payout but keeps the warning. A range uses the minimum for the calculation. Print the plan for the yield of each step.
 - **No qualifying batches** explains the active minimum, available money, stock, profession filters or incomplete data. Lower Min or adjust scope and recalculate without another full scan.
 - A merchant visit records eligible unlimited cash offers and pack sizes for this character. Visit the supplier, then recalculate to apply the observed price. The in-game offer expires after 48 hours or a client build change.
@@ -120,11 +137,11 @@ These results are optimal only within the evaluated alternatives and scan. Route
 
 ### Recipe and price safety
 
-The [catalog](addon/WoWGoldProbe/Catalog.lua) uses Blizzard-derived data from [auctionhouse.tk.gg](https://auctionhouse.tk.gg/data/). Version 0.4.0 includes 8,446 per-unit NPC payouts in copper, 1,992 recipes and 5,720 routes. The reference snapshot is dated December 16, 2026 at 18:32 UTC. The in-game scanner gets auction prices and stock directly from WoW. It makes no web requests.
+The [catalog](addon/WoWGoldProbe/Catalog.lua) uses Blizzard-derived data from [auctionhouse.tk.gg](https://auctionhouse.tk.gg/data/). The public reference includes 8,446 per-unit NPC payouts in copper, 1,992 recipes and 5,720 routes. The reference snapshot is dated December 16, 2026 at 18:32 UTC. The in-game scanner gets auction prices and stock directly from WoW. It makes no web requests.
 
-**Payouts.** A same-build [WoW item check](https://github.com/Gethe/wow-ui-source/blob/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated/ItemDocumentation.lua) takes priority, even for zero. Otherwise a bundled value is an estimate. Fifteen known suspect IDs require local evidence, including eight discrepancies found during testing and earlier price holds with one overlap. Missing and zero payouts cannot produce a plan. A search for the exact variant and the merchant’s actual offer remain the final checks.
+**Payouts.** A same-build [WoW item check](https://github.com/Gethe/wow-ui-source/blob/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated/ItemDocumentation.lua) takes priority, even for zero. A matching build’s bundled client checks take precedence over public estimates. Known suspect IDs require a checked payout. Missing and zero payouts cannot produce a plan. A search for the exact variant and the merchant’s actual offer remain the final checks.
 
-Each new scan checks qualifying catalog estimates, held items and missing data. The add-on requests uncached items in small groups and handles `ITEM_DATA_LOAD_RESULT`. It bounds the wait and saves late successes for the next recalculation. Sell values are account-wide and reset on a game build change. Merchant costs and learned recipes are character-specific in game.
+In addition to the background pass, each new scan prioritizes qualifying public estimates, held items and missing data. The add-on requests uncached items in small groups and handles `ITEM_DATA_LOAD_RESULT`. It bounds the wait and saves late successes for the next recalculation. Sell values are account-wide and reset on a game build change. Merchant costs and learned recipes are character-specific in game.
 
 **Yields.** Open your own profession window, then recalculate. Matching [client schematics](https://github.com/Gethe/wow-ui-source/blob/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated/TradeSkillUITypesDocumentation.lua) provide minimum and maximum output per craft. The solver uses the minimum throughout the route, including intermediate crafts, and displays the range. An observed craft count is a sample and does not establish a guaranteed yield. Older saved minima remain estimates until the full range is available.
 
@@ -169,7 +186,7 @@ python profit.py watch
 - `--offline` uses the disk cache. Online scans fetch market data at most once an hour under normal operation and cache the recipe catalog for a day. `--books 8` spends the detail budget on priority items, up to 30. Matching cached detail remains available with `--books 0`.
 - The desktop source is [US Normal Alliance overview](https://auctionhouse.tk.gg/api/m/us-2-111) and [recipe catalog](https://auctionhouse.tk.gg/api/recipes). The overview is an hourly snapshot. For priority items the scanner fetches up to 60 price levels and checks that house, ID, first price and snapshot agree. It never extrapolates beyond the returned levels.
 - Without a matching book the model permits one unit at the lowest ask and estimates the rest of the reported near-ask quantity at the ask plus 5%, rounded up. Estimated depth is labeled. Deeper opportunities may be missed. Desktop reports show a stale warning at the configured age at scan time. Check the displayed UTC timestamp when reopening an old report.
-- `--verified-only` requires a recent client or manual NPC payout. It does not certify an AH purchase price, recipe output, access or actual profit. The default shows clearly marked feed-only data so the first run is useful.
+- `--verified-only` requires a same-build local or bundled client payout or a recent manual payout. It does not certify an AH purchase price, recipe output, access or actual profit. The default shows clearly marked feed-only data so the first run is useful.
 - `--budget` is per lot. With no desktop cap the maximum example may require far more gold than you have. Use a budget to get realistic results. Set permanent defaults in [settings.json](settings.json). An empty profession or recipe list means no restriction. A recipe list must include needed subrecipes.
 
 ### Local quotes and automatic activity capture
@@ -184,9 +201,20 @@ python profit.py verify 6450 clear
 python profit.py sync
 ~~~
 
-A zero price temporarily marks an item unsellable. Fresh local checks override the feed. Desktop payout and merchant observations have a default validity window of 48 hours. Desktop reports also import same-build recipe ranges and label the source of every crafting step. The add-on resets account-wide observations on a client build change. With multiple saved accounts, set `WOWGOLD_SAVED` to the particular `WTF\Account\<account>\SavedVariables\WoWGoldProbe.lua` file you want.
+A zero price temporarily marks an item unsellable. Fresh local checks override the feed. Desktop manual prices and merchant observations have a default validity window of 48 hours. The desktop scanner uses client payouts for the build in the account file and reads matching bundled values when a local check is missing. Desktop reports also import same-build recipe ranges and label the source of every crafting step. The add-on resets account-wide observations on a client build change. With multiple saved accounts, set `WOWGOLD_SAVED` to the particular `WTF\Account\<account>\SavedVariables\WoWGoldProbe.lua` file you want.
 
 The probe keeps the last 1,000 observations from supported purchase, crafting and cash events. The next desktop scan writes `reports/activity.csv` if there are events. No credentials, chat text or buyer names are needed. Item and commodity events supply counts. An auction visit’s total cash change can include other actions. A merchant sale match requires decreases in inventory whose expected NPC value exactly equals the observed gold increase, with no added item types or increases. Mixed sessions may have only a cash entry. **Never add a sale match to its corresponding merchant cash line.** The two observations describe the same money. These events do not yet form a reconciled profit ledger.
+
+### Packaging checked NPC sell prices
+
+For a new release, wait for `/wgvendors` to finish, then use `/reload` or log out to write the account file. Run these commands from the checkout.
+
+~~~sh
+python3 build_vendor_prices.py
+python3 package_addon.py
+~~~
+
+The exporter accepts `--saved PATH` or `WOWGOLD_SAVED` for a specific account file. It reads numeric sell records as text, filters invalid, future and wrong-build observations, and merges the results with the previous table only when the builds match. It reports actual coverage separately from the number of extra item IDs. The generated file contains the build number and item-to-copper pairs. No account details, auction snapshots, merchant discounts, timestamps, activity or character settings belong in the release. Missing IDs are checked on the next login. The public catalog generator runs separately and leaves this table intact.
 
 ### Files and maintenance
 
@@ -211,7 +239,7 @@ python profit.py scan
 python profit.py scan --offline
 ~~~
 
-For developers with the reference Lua 5.1 interpreter, run `lua tests/game_smoke.lua` and `python tests/compare_engines.py lua` from this directory. The smoke harness supplies simulated WoW events for scan restoration, asynchronous pricing, currency fields, exact shopping totals and variable yields. The cross-check compares the two engines against the same cached books and a 2,000g test budget. WoW supplies its own Lua interpreter during play.
+For developers with the reference Lua 5.1 interpreter, run `lua tests/game_smoke.lua`, `lua tests/vendor_smoke.lua` and `python tests/compare_engines.py lua` from this directory. The smoke harness supplies simulated WoW events for scan restoration, asynchronous pricing, currency fields, exact shopping totals and variable yields. The cross-check compares the two engines against the same cached books and a 2,000g test budget. WoW supplies its own Lua interpreter during play.
 
 Each new release needs a live smoke test. Start with a low cap, check that the full scan completes, compare one visible stack total, confirm one actual vendor price and one recipe yield, then check the saved activity after a UI reload. Verify that the panel reopens with the original scan age and can recalculate during cooldown. Check that a visited merchant’s pack price is the expected amount. If the API changes, confirm the TOC interface and review [the Forever UI definitions](https://github.com/Gethe/wow-ui-source/tree/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated).
 

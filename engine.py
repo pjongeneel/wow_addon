@@ -157,7 +157,7 @@ class Model:
         self.stamp = m["t"]
         self.cfg = cfg
         self.names, self.payouts, self.holds = {}, {}, {}
-        self.checked, self.conflicts = set(), set()
+        self.checked, self.conflicts, self.bundled = set(), set(), set()
         self.asks, self.offers, self.supply, self.depth = {}, {}, {}, {}
         self.reasons = Counter()
         self.recipes, self.makers = {}, defaultdict(list)
@@ -179,7 +179,8 @@ class Model:
             k = int(s)
             if k not in self.names:
                 continue
-            if not 0 <= now-rec["timestamp"] <= cfg["verification_hours"]*3600:
+            build_scoped = rec.get("source") in ("client","bundled") and positive(rec.get("build"))
+            if rec["timestamp"] > now or (not build_scoped and now-rec["timestamp"] > cfg["verification_hours"]*3600):
                 self.holds[k] = "Local price expired"
                 continue
             self.holds.pop(k, None)
@@ -187,8 +188,11 @@ class Model:
             if k in public and price != public[k]:
                 self.conflicts.add(k)
             if price == 0:
-                self.holds[k] = "Locally marked unsellable"
+                self.holds[k] = "Client reports no vendor payout"
+                self.payouts.pop(k, None)
             elif positive(price):
+                if rec.get("source")=="bundled":
+                    self.bundled.add(k)
                 self.checked.add(k)
                 self.payouts[k] = price
             else:
@@ -425,7 +429,7 @@ class Model:
                     recipe=route.steps[0].id if steps else 0, runs=runs, units=runs*route.yield_per,
                     sell=self.payouts[k], spent=spend, payout=proceeds, profit=gain,
                     expenses=expenses, first=first, preferred=target, checked=k in self.checked,
-                    conflict=k in self.conflicts,
+                    conflict=k in self.conflicts, bundled=k in self.bundled,
                     approx=any(f.approx for f in fills.values()), steps=steps, inputs=lines)
 
 

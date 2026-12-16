@@ -1,6 +1,6 @@
 local _,G=...
 local win=CreateFrame("Frame","WoWGoldWindow",UIParent,"BackdropTemplate")
-win:SetSize(792,580)
+win:SetSize(792,620)
 win:SetPoint("CENTER")
 win:SetFrameStrata("DIALOG")
 win:SetClampedToScreen(true)
@@ -141,6 +141,12 @@ shopping:SetSpacing(3)
 local coverage=label(win,20,506,752,20,"GameFontHighlightSmall")
 local footer=label(win,20,532,752,40,"GameFontHighlightSmall")
 bar(20,496,752,1)
+bar(20,573,752,1)
+local dbText=label(win,20,588,535,22,"GameFontHighlightSmall")
+local pause=button(559,582,92,"Pause",function()
+    G.vendorControl(G.vendorPaused() and "resume" or "pause")
+end)
+local verify=button(655,582,120,"Reverify",function() G.vendorControl("reverify") end)
 local buttons={}
 local modes={"preferred","first","best"}
 local modeNames={preferred="Goal lot",first="Min lot",best="Best lot"}
@@ -184,6 +190,8 @@ local function clipped(x,n) return x:len()>n and x:sub(1,n-2)..".." or x end
 function G.refresh()
     if not win:IsShown() then return end
     message:SetText(G.status)
+    dbText:SetText("Vendor DB   "..G.vendorStatus())
+    pause:SetText(G.vendorPaused() and "Resume" or "Pause")
     coverage:SetText(G.coverage and G.coverageText or "")
     scope:SetText(G.config.scope)
     G.page=G.page or 1
@@ -221,7 +229,8 @@ function G.refresh()
         if lot.maxUnits and lot.maxUnits>units then units=units.."-"..lot.maxUnits end
         title:SetText(G.name(lot.item).." x"..units)
         local flags={lot.payoutSource=="client" and "NPC checked" or
-            lot.payoutSource=="conflict" and "NPC conflict (using client)" or "NPC estimate"}
+            lot.payoutSource=="bundled" and "NPC checked (bundle)" or
+            lot.payoutSource=="conflict" and "NPC conflict (checked)" or "NPC estimate"}
         if lot.disputed then flags[#flags+1]="yield disputed"
         elseif lot.estimatedYield then flags[#flags+1]="yield estimate" end
         if lot.variable then flags[#flags+1]="min yield" end
@@ -257,7 +266,7 @@ win:SetScript("OnUpdate",function(_,elapsed)
     elapsedSinceRefresh=elapsedSinceRefresh+elapsed
     if elapsedSinceRefresh>=1 then
         elapsedSinceRefresh=0
-        if G.scanTime and not G.busy then G.refresh() end
+        if not G.busy then G.refresh() end
     end
 end)
 SLASH_WOWGOLD1="/wg"

@@ -1,5 +1,5 @@
 -- Read-only: no trade, sale, craft, input simulation or AH query calls.
-local addon, shared = ...
+local _, G = ...
 local frame = CreateFrame("Frame")
 local pending, requested, count, loaded = {}, {}, 0, false
 local _, build = GetBuildInfo()
@@ -8,10 +8,10 @@ local function readable(value)
     return not issecretvalue or not issecretvalue(value)
 end
 
-shared.readable = readable
+G.readable = readable
 
 -- Same-build checks are reusable across scans and characters, including zero.
-function shared.savedSell(id)
+function G.savedSell(id)
     local row = WoWGoldProbeDB["S:"..id]
     if type(row) ~= "string" then return end
     local price, ts, version = row:match("^(%d+)|(%d+)|(%d+)$")
@@ -22,20 +22,30 @@ function shared.savedSell(id)
     WoWGoldProbeDB["S:"..id]=nil
 end
 
+-- Local observation > matching release build > public estimate (in Scanner).
+function G.sell(id)
+    local price=G.savedSell(id)
+    if price~=nil then return price,"client" end
+    if G.vendorBuild==build and G.verifiedVendor[id]~=nil then
+        return G.verifiedVendor[id],"bundled"
+    end
+end
+
 local function record(id)
-    local name, _, _, _, _, _, _, _, _, _, payout = C_Item.GetItemInfo(id)
-    if not readable(name) or not readable(payout) or not name or type(payout) ~= "number" or payout < 0 or payout >= 2^53 or payout ~= math.floor(payout) then return false end
+    local ok, name, _, _, _, _, _, _, _, _, _, payout = pcall(C_Item.GetItemInfo,id)
+    if not ok or not readable(name) or not readable(payout) or not name or type(payout) ~= "number" or payout < 0 or payout >= 2^53 or payout ~= math.floor(payout) then return false end
     WoWGoldProbeDB["S:" .. id] = string.format("%.0f|%d|%s",payout,GetServerTime(),build)
     count = count + 1
+    G.vendorRecorded(id,payout)
     pending[id],requested[id] = nil,nil
     return true
 end
-shared.record = record
+G.record = record
 
 -- Register before requesting. An already cached item can complete synchronously.
 -- Share work with desktop watchlists. Only successful, readable responses persist.
-function shared.requestSell(id)
-    if shared.savedSell(id) ~= nil or pending[id] then return end
+function G.requestSell(id,force)
+    if pending[id] or (not force and G.sell(id)~=nil) then return end
     if record(id) or not C_Item.RequestLoadItemDataByID then return end
     local request = {}
     pending[id],requested[id] = request,true
@@ -48,7 +58,193 @@ function shared.requestSell(id)
     end)
 end
 
-function shared.waitingForSell(id) return pending[id] ~= nil end
+function G.waitingForSell(id) return pending[id] ~= nil end
+
+-- Account-wide, build-specific NPC payouts. This worker never queries the AH.
+G.verifiedVendor=G.verifiedVendor or {}
+local db, state, scheduled
+local function valid(id)
+    return type(id)=="number" and id>0 and id<2147483648 and id==math.floor(id)
+end
+
+local function schedule(delay)
+    if scheduled or db.paused then return end
+    scheduled=true
+    C_Timer.After(delay,function()
+        scheduled=false
+        if not db.paused then G.vendorTick() end
+    end)
+end
+
+local function add(id)
+    if not valid(id) or state.ids[id] then return end
+    state.ids[id]=true
+    state.total=state.total+1
+    state.queue[#state.queue+1]=id
+end
+
+-- Keep new IDs from any scope, including listings absent from the release.
+function G.discoverVendor(id)
+    if not db or not valid(id) or state.ids[id] then return end
+    db.extra[id]=true
+    add(id)
+    state.running=true
+    schedule(0.1)
+end
+
+local function classify(id,price,source)
+    local previous=state.classes[id]
+    if previous then state[previous]=state[previous]-1 end
+    if state.conflict[id] then state.conflicts=state.conflicts-1 end
+    local ref=G.vendor[id]
+    state.conflict[id]=price~=nil and ref~=nil and price~=ref
+    if state.conflict[id] then state.conflicts=state.conflicts+1 end
+    state.classes[id]=source
+    state[source]=state[source]+1
+end
+
+function G.vendorRecorded(id,price)
+    if not db then return end
+    G.discoverVendor(id)
+    db.recheck[id]=nil
+    classify(id,price,"client")
+    state.changed=true
+    state.active[id]=nil
+    if not state.running and not db.paused then schedule(0.2) end
+end
+
+local function start(force)
+    state={ids={},queue={},cursor=1,active={},attempts={},classes={},conflict={},
+        total=0,client=0,bundled=0,conflicts=0,failed=0,running=true}
+    G.vendorState=state
+    for id in pairs(G.vendor) do add(id) end
+    for id,price in pairs(G.verifiedVendor) do
+        add(id)
+        -- A known conflict should stay on hold after a patch until checked again.
+        if G.vendor[id]~=nil and price~=G.vendor[id] then G.hold[id]=true end
+    end
+    for id in pairs(G.hold) do add(id) end
+    for _,r in pairs(G.recipes) do
+        add(r[1])
+        for i=1,#r[4],2 do add(r[4][i]) end
+    end
+    for key in pairs(WoWGoldProbeDB) do
+        if type(key)=="string" then
+            local id=tonumber(key:match("^S:(%d+)$"))
+            if valid(id) then
+                if not state.ids[id] then db.extra[id]=true end
+                add(id)
+            end
+        end
+    end
+    for id in pairs(db.extra) do add(id) end
+    for id in pairs(db.recheck) do add(id) end
+    if force then for id in pairs(state.ids) do db.recheck[id]=true end end
+    -- Paused logins still display completed work, without loading any items.
+    if db.paused then
+        for id in pairs(state.ids) do
+            local price,source=G.sell(id)
+            if price~=nil and not db.recheck[id] then classify(id,price,source) end
+        end
+    end
+    schedule(0.25)
+end
+
+function G.startVendors()
+    local account=WoWGoldProbeDB
+    db=account.vendors or {}
+    account.vendors=db
+    db.extra=db.extra or {}
+    db.recheck=db.recheck or {}
+    start(false)
+end
+
+local function retry(id)
+    if state.attempts[id]<3 then
+        state.queue[#state.queue+1]=id
+    else
+        classify(id,nil,"failed")
+    end
+end
+
+-- Work in small batches, giving foreground scan and pricing jobs priority.
+-- Request completion can happen synchronously, through an event or after timeout.
+function G.vendorTick()
+    if db.paused then return end
+    if G.busy or (InCombatLockdown and InCombatLockdown()) then schedule(1) return end
+    state.running=true
+    local outstanding=0
+    for id in pairs(state.active) do
+        if G.waitingForSell(id) then outstanding=outstanding+1
+        else state.active[id]=nil retry(id) end
+    end
+    local sent,visited=0,0
+    while state.cursor<=#state.queue and visited<200 and sent<8 and outstanding<32 do
+        local id=state.queue[state.cursor]
+        state.cursor=state.cursor+1
+        visited=visited+1
+        local price,source=G.sell(id)
+        if price~=nil and not db.recheck[id] then
+            classify(id,price,source)
+        else
+            state.attempts[id]=(state.attempts[id] or 0)+1
+            state.active[id]=true
+            G.requestSell(id,db.recheck[id])
+            sent=sent+1
+            if state.active[id] then outstanding=outstanding+1 end
+        end
+    end
+    if state.cursor<=#state.queue or next(state.active) then
+        schedule(sent==0 and outstanding==0 and 0 or 0.10)
+    else
+        state.running=false
+        if state.changed and G.books and GetServerTime()-G.scanTime<G.scanLifetime then
+            state.changed=false
+            G.recalculate()
+        end
+        if G.refresh then G.refresh() end
+    end
+end
+
+function G.vendorStatus()
+    if not state then return "NPC database loading" end
+    local done=state.client+state.bundled
+    local mode=db.paused and "Paused" or state.running and "Checking" or state.failed>0 and "Incomplete" or "Ready"
+    return string.format("%s  %d/%d  (%d%%)   %d left   %d conflicts   %d failed",mode,done,state.total,
+        math.floor(100*done/math.max(1,state.total)),state.total-done-state.failed,state.conflicts,state.failed)
+end
+function G.vendorControl(command)
+    if not db then return end
+    if command=="pause" then db.paused=true
+    elseif command=="resume" then
+        db.paused=false
+        if not state.running and state.failed>0 then start(false) else schedule(0) end
+    elseif command=="reverify" then
+        db.paused=false
+        start(true)
+    elseif command=="retry" then
+        db.paused=false
+        start(false)
+    elseif command~="" then
+        print("WoWGold: /wgvendors [pause, resume, retry, reverify] or /wgvendors ITEM_ID")
+        return
+    end
+    if G.refresh then G.refresh() end
+    print("WoWGold NPC database: "..G.vendorStatus())
+    print("Build "..G.build.."   "..state.client.." local   "..state.bundled.." bundled")
+end
+function G.vendorPaused() return db and db.paused end
+SLASH_WOWGOLDVENDORS1="/wgvendors"
+SlashCmdList.WOWGOLDVENDORS=function(message)
+    local cmd=(message or ""):lower():match("^%s*(.-)%s*$")
+    local id=tonumber(cmd)
+    if valid(id) then
+        G.discoverVendor(id)
+        db.recheck[id]=true
+        start(false)
+        print("WoWGold: queued NPC recheck for #"..id..". Inspect with /wgcheck "..id)
+    else G.vendorControl(cmd) end
+end
 
 local function begin()
     if loaded then return end
@@ -64,17 +260,24 @@ local function begin()
     WoWGoldCharacter.ranges = WoWGoldCharacter.ranges or {}
     WoWGoldCharacter.offers = WoWGoldCharacter.offers or {}
     WoWGoldCharacter.learned = WoWGoldCharacter.learned or {}
-    shared.build = build
+    G.build = build
     -- A prior build can have stale prices even within a few hours.
     if WoWGoldProbeDB.build ~= build then
-        WoWGoldProbeDB = {build=build}
+        local old=WoWGoldProbeDB.vendors or {}
+        local prior=WoWGoldProbeDB
+        WoWGoldProbeDB = {build=build,vendors={extra=old.extra,paused=old.paused},
+            lastScan=prior.lastScan,serial=prior.serial}
+        for key,row in pairs(prior) do
+            if type(key)=="string" and key:match("^L:%d+$") then WoWGoldProbeDB[key]=row end
+        end
     end
-    if not shared.snapshot or GetServerTime() - shared.snapshot > (shared.maxAge or 7200) then
-        shared.items = {}
+    G.startVendors()
+    if not G.snapshot or GetServerTime() - G.snapshot > (G.maxAge or 7200) then
+        G.items = {}
     end
     local cursor = 1
     local function tick()
-        local id = shared.items[cursor]
+        local id = G.items[cursor]
         if not id then
             C_Timer.After(2, function()
                 print("WoWGold ready. Use /wgscan at the Alliance AH, or /wg for the panel.")
@@ -82,7 +285,7 @@ local function begin()
             return
         end
         cursor = cursor + 1
-        shared.requestSell(id)
+        G.requestSell(id)
         C_Timer.After(0.12,tick)
     end
     tick()
@@ -193,7 +396,7 @@ frame:SetScript("OnEvent",function(_,event,id,success)
             elseif not record(id) then
                 local request=pending[id]
                 C_Timer.After(0.1,function()
-                    if pending[id]==request and shared.savedSell(id)==nil then
+                    if pending[id]==request then
                         pending[id]=nil
                         record(id)
                     end
@@ -235,14 +438,16 @@ SLASH_WOWGOLDPROBE1 = "/wgcheck"
 SlashCmdList.WOWGOLDPROBE = function(message)
     local id=tonumber(message)
     if id and id>0 and id==math.floor(id) then
-        local checked,ref=shared.savedSell(id),shared.vendor[id]
-        local source=checked~=nil and (ref~=nil and ref~=checked and "conflict, using client" or "checked")
-            or shared.hold[id] and "held" or ref~=nil and "estimate" or "missing"
-        local function value(p) return p and shared.coins(p) or "unknown" end
-        print("WoWGold #"..id.."   "..source.."   Client "..value(checked).."   Catalog "..value(ref))
+        local checked,origin=G.sell(id)
+        local ref=G.vendor[id]
+        local source=origin or G.hold[id] and "held" or ref~=nil and "estimate" or "missing"
+        if checked~=nil and ref~=nil and ref~=checked then source=source.." / conflict" end
+        local function value(p) return p and G.coins(p) or "unknown" end
+        print("WoWGold #"..id.."   "..source.."   Checked "..value(checked).."   Catalog "..value(ref))
         return
     end
-    print("WoWGold: "..count.." NPC checks this session. "..(shared.status or ""))
-    if shared.coverage then print(shared.coverageText) end
+    print("WoWGold: "..count.." NPC checks this session. "..(G.status or ""))
+    if G.coverage then print(G.coverageText) end
+    print("NPC database: "..G.vendorStatus())
     print("Inspect a payout with /wgcheck ITEM_ID. Retry missing and qualifying estimates with /wgverify.")
 end
