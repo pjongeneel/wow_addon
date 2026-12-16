@@ -81,6 +81,16 @@ local function show()
     win:Show()
     G.refresh()
 end
+win:RegisterEvent("PLAYER_LOGOUT")
+win:RegisterEvent("PLAYER_ENTERING_WORLD")
+win:SetScript("OnEvent",function(_,event,_,isReload)
+    if not WoWGoldCharacter then return end
+    if event=="PLAYER_LOGOUT" then
+        WoWGoldCharacter.panelOpen=win:IsShown()
+    elseif isReload and WoWGoldCharacter.panelOpen then
+        show()
+    end
+end)
 button(18,92,100,"Scan AH",function() apply() G.scan() end)
 button(125,92,115,"Recalculate",function() apply() G.recalculate() end)
 scope=button(246,92,150,"All",function()
@@ -189,10 +199,18 @@ function G.refresh()
         shopping:SetText(table.concat(lines,"\n",1,math.min(9,#lines)))
     end
     local age=G.scanTime and math.floor((GetServerTime()-G.scanTime)/60)
-    local stamp=age and ("Scan age "..age.." min. ") or ""
-    if age and age>=120 then stamp="|cffff7755EXPIRED. Scan again.|r " end
+    local stamp=age and ((G.restored and "Saved scan " or "Scan age ")..age.." min. ") or ""
+    if age and (age<0 or age*60>=G.scanLifetime) then stamp="|cffff7755EXPIRED. Scan again.|r " end
     footer:SetText(stamp.."Cap is limited to current gold. * Catalog shop price. Check yields and live quotes.\nAll shows hypothetical recipes. Learned uses observed outputs. Gold totals exclude time and one-time training costs.")
 end
+local elapsedSinceRefresh=0
+win:SetScript("OnUpdate",function(_,elapsed)
+    elapsedSinceRefresh=elapsedSinceRefresh+elapsed
+    if elapsedSinceRefresh>=15 then
+        elapsedSinceRefresh=0
+        if G.scanTime and not G.busy then G.refresh() end
+    end
+end)
 SLASH_WOWGOLD1="/wg"
 SlashCmdList.WOWGOLD=function() if win:IsShown() then win:Hide() else show() end end
 SLASH_WOWGOLDSCAN1="/wgscan"

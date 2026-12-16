@@ -2,7 +2,7 @@
 local _, G = ...
 local AH = C_AuctionHouse
 local frame = CreateFrame("Frame")
-local opened, waiting, generation = false, false, 0
+local opened, waiting, reading, generation = false, false, false, 0
 local clock = debugprofilestop or function() return GetTime()*1000 end
 local config = {minimum=20000,goal=30000,limit=5000,scope="All"}
 G.config, G.results, G.status = config, {}, "Open a US Normal Alliance capital auction house."
@@ -11,10 +11,7 @@ local function status(msg)
     if G.refresh then G.refresh() end
 end
 
-local function allowed()
-    if not opened and not (AuctionHouseFrame and AuctionHouseFrame:IsShown()) then
-        return false,"Open the auction house first."
-    end
+local function supportedCharacter()
     if not UnitFactionGroup or UnitFactionGroup("player")~="Alliance" then
         return false,"Alliance characters only."
     end
@@ -27,6 +24,15 @@ local function allowed()
             end
         end
     end
+    return true
+end
+
+local function allowed()
+    if not opened and not (AuctionHouseFrame and AuctionHouseFrame:IsShown()) then
+        return false,"Open the auction house first."
+    end
+    local valid,why=supportedCharacter()
+    if not valid then return false,why end
     local id=C_Map and C_Map.GetBestMapForUnit("player")
     local city=GetRealZoneText and GetRealZoneText()
     local cities={[1453]=true,[1455]=true,[1457]=true,[84]=true,[87]=true,[89]=true}
@@ -36,6 +42,33 @@ local function allowed()
     return true
 end
 G.allowed = allowed
+
+-- One private snapshot per character. Persist each price level exactly once,
+-- without seller names, auction IDs, derived costs or previously ranked plans.
+local formatVersion, marketKey = 1, "us-2-111"
+local function recent(stamp)
+    if type(stamp)~="number" then return false end
+    local age=GetServerTime()-stamp
+    return age>=0 and age<G.scanLifetime
+end
+local function packCurve(c)
+    local parts={}
+    for j,p in ipairs(c.prices) do
+        parts[j]=string.format("%.0f:%.0f,",p,c.ends[j]-(c.ends[j-1] or 0))
+    end
+    return table.concat(parts)
+end
+local function unpackCurve(text)
+    if type(text)~="string" or #text==0 then return end
+    local levels,last,offset={},0,1
+    for at,p,q,following in text:gmatch("()(%d+):(%d+),()") do
+        p,q=tonumber(p),tonumber(q)
+        if at~=offset or p<=last or q<=0 or p*q>=2^53 then return end
+        levels[p],last,offset=q,p,following
+    end
+    if offset~=#text+1 then return end
+    return G.curve(levels)
+end
 
 local function session(stamp)
     G.results={}
@@ -57,7 +90,7 @@ local function job(fn)
         deadline=clock()+4
         local ok,delay=coroutine.resume(task)
         if not ok then
-            G.busy=false
+            G.busy,reading=false,false
             status("Stopped. " .. tostring(delay))
             print("WoWGold: " .. tostring(delay))
         elseif coroutine.status(task)~="dead" then
@@ -121,7 +154,7 @@ local function updateTradeSkill()
     end)
 end
 
-local function priceAndRank(tick)
+local function priceAndRank(tick,restoreView)
     local opts={minimum=config.minimum,goal=math.max(config.minimum,config.goal),limit=config.limit,
                 budget=math.min(config.budget or math.huge,GetMoney()),yields={}}
     local scope=config.scope
@@ -138,6 +171,18 @@ local function priceAndRank(tick)
     for _ in pairs(wanted) do total=total+1 end
     -- Use the game item cache first. Never use old web payouts in the live model.
     local function check(id)
+        -- Reloading a panel should not require re-requesting thousands of items.
+        -- Explicit Recalculate always asks the client for vendor values again.
+        if restoreView then
+            local saved=WoWGoldProbeDB["S:"..id]
+            if type(saved)=="string" then
+                local p,ts,build=saved:match("^(%d+)|(%d+)|(%d+)$")
+                if p and build==G.build and tonumber(ts)>=G.scanTime and tonumber(ts)<=GetServerTime() then
+                    if tonumber(p)>0 then quotes[id]=tonumber(p) end
+                    return true
+                end
+            end
+        end
         if G.record(id) then
             local row=WoWGoldProbeDB["S:"..id]
             local price=tonumber(row:match("^(%d+)|"))
@@ -171,24 +216,64 @@ local function priceAndRank(tick)
     for index,g in ipairs(ranked) do plans[index]=g.preferred or g.first end
     G.results=ranked
     G.publish(plans,G.scanTime)
-    G.select(plans[1])
     G.chosen,G.page,G.lotMode=1,1,"preferred"
+    if restoreView then
+        for index,g in ipairs(ranked) do
+            local rid=g.best.plan and g.best.plan[1] or 0
+            if g.item==restoreView.item and rid==restoreView.recipe then
+                G.chosen,G.page=index,math.ceil(index/5)
+                if restoreView.mode=="best" or restoreView.mode=="first" then
+                    G.lotMode=restoreView.mode
+                end
+                break
+            end
+        end
+    end
+    local selected=ranked[G.chosen]
+    G.select(selected and (selected[G.lotMode] or selected.first))
     local hint=""
     if scope=="Learned" and not next(opts.learned) then hint=" Open your profession, then recalculate." end
-    status(#ranked.." matches   /   "..G.rows.." buyout rows   /   "..skipped.." missing NPC lookups."..hint)
+    status((G.restored and "Saved scan   /   " or "")..#ranked.." matches   /   "..G.rows.." buyout rows   /   "..skipped.." missing NPC lookups."..hint)
     print("WoWGold: "..G.status)
 end
 
 function G.recalculate()
     if G.busy or waiting then return end
-    if not G.books or GetServerTime()-G.scanTime>7200 then
+    if not G.books or not recent(G.scanTime) then
         status("No recent full scan. Open the Alliance AH and scan.") return
     end
     session(G.scanTime)
     job(priceAndRank)
 end
 
-local function collect(tick)
+local function restore()
+    local s=WoWGoldCharacter.scan
+    if not s or not supportedCharacter() or G.busy or G.books then return end
+    local function discard()
+        WoWGoldCharacter.scan=nil
+        status("Saved scan expired or incompatible. Use Scan AH for fresh data.")
+    end
+    if type(s)~="table" or s.version~=formatVersion or s.market~=marketKey or
+       s.build~=G.build or not recent(s.stamp) or type(s.tiers)~="table" or
+       type(s.rows)~="number" or s.rows<=0 then discard() return end
+    status("Restoring the last completed Alliance scan...")
+    job(function(tick)
+        local books,count={},0
+        for id,text in pairs(s.tiers) do
+            if type(id)~="number" or id<=0 or id~=math.floor(id) then discard() return end
+            local curve=unpackCurve(text)
+            if not curve then discard() return end
+            books[id],count=curve,count+1
+            tick()
+        end
+        if count==0 or count~=s.count or count>s.rows or not recent(s.stamp) then discard() return end
+        G.books,G.rows,G.scanTime,G.restored=books,s.rows,s.stamp,true
+        session(s.stamp)
+        priceAndRank(tick,WoWGoldCharacter.scanView or {})
+    end)
+end
+
+local function collect(tick,stamp)
     local total=AH.GetNumReplicateItems()
     if not total or total<=0 then status("No AH data received. Try again later.") return end
     local depth,rows={},0
@@ -212,13 +297,21 @@ local function collect(tick)
     if total~=AH.GetNumReplicateItems() then
         status("Scan changed during import. No results used.") return
     end
-    local books={}
+    local books,tiers,count={},{},0
     for k,levels in pairs(depth) do
         books[k]=G.curve(levels)
+        tiers[k]=packCurve(books[k])
+        count=count+1
         tick()
     end
     depth=nil
-    G.rows,G.books=rows,books
+    -- Commit only complete reads. A stopped/failed replacement never erases
+    -- the previous successful snapshot. The separate AH cooldown is untouched.
+    WoWGoldCharacter.scan={version=formatVersion,market=marketKey,build=G.build,
+        stamp=stamp,rows=rows,count=count,tiers=tiers}
+    G.rows,G.books,G.scanTime,G.restored=rows,books,stamp,false
+    reading=false
+    session(stamp)
     priceAndRank(tick)
 end
 
@@ -238,8 +331,7 @@ function G.scan()
     end
     generation=generation+1
     local token=generation
-    G.books,G.scanTime,G.rows=nil,now,0
-    session(now)
+    G.requestTime=now
     waiting,G.busy=true,true
     status("Waiting for the auction house. Keep it open. Full scans can take minutes.")
     local sent,err=pcall(AH.ReplicateItems)
@@ -258,7 +350,7 @@ end
 
 function G.stop()
     generation=generation+1
-    G.busy,waiting=false,false
+    G.busy,waiting,reading=false,false,false
     status("Stopped. No trades made.")
 end
 
@@ -266,27 +358,37 @@ local function settle(token,previous)
     if not waiting or token~=generation then return end
     local count=AH.GetNumReplicateItems()
     if count>0 and count==previous then
-        waiting=false
+        waiting,reading=false,true
         WoWGoldProbeDB.lastScan=GetServerTime()
-        job(collect)
+        job(function(tick)
+            collect(tick,G.requestTime)
+            reading=false
+        end)
     else
         C_Timer.After(1.5,function() settle(token,count) end)
     end
 end
 
 for _,event in ipairs({"AUCTION_HOUSE_SHOW","AUCTION_HOUSE_CLOSED","REPLICATE_ITEM_LIST_UPDATE",
-    "TRADE_SKILL_SHOW","TRADE_SKILL_LIST_UPDATE","PLAYER_LOGIN"}) do frame:RegisterEvent(event) end
+    "TRADE_SKILL_SHOW","TRADE_SKILL_LIST_UPDATE","PLAYER_LOGIN","PLAYER_LOGOUT"}) do frame:RegisterEvent(event) end
 frame:SetScript("OnEvent",function(_,event)
     if event=="PLAYER_LOGIN" then
         if WoWGoldCharacter and WoWGoldCharacter.settings then
             for k,v in pairs(WoWGoldCharacter.settings) do config[k]=v end
+        end
+        C_Timer.After(0,restore)
+    elseif event=="PLAYER_LOGOUT" and WoWGoldCharacter then
+        local selected=G.results[G.chosen or 1]
+        if selected then
+            WoWGoldCharacter.scanView={item=selected.item,mode=G.lotMode,
+                recipe=selected.best.plan and selected.best.plan[1] or 0}
         end
     elseif event=="AUCTION_HOUSE_SHOW" then
         opened=true
         if G.refresh then G.refresh() end
     elseif event=="AUCTION_HOUSE_CLOSED" then
         opened=false
-        if waiting or (G.busy and not G.books) then G.stop() end
+        if waiting or reading then G.stop() end
     elseif event=="REPLICATE_ITEM_LIST_UPDATE" and waiting then
         local token=generation
         C_Timer.After(1.5,function() settle(token,AH.GetNumReplicateItems()) end)

@@ -1,5 +1,6 @@
 -- Run with Lua 5.1 from the project directory. No connection to a client.
 local G,frames,queue={}, {}, {}
+local panel
 local now,cash,zone=1797438742,1000000,1453
 function GetServerTime() return now end
 function GetBuildInfo() return "1.60.1","71000" end
@@ -38,8 +39,9 @@ local function object()
     function o:CreateTexture() return object() end
     return o
 end
-function CreateFrame()
+function CreateFrame(_,name)
     local o=object()
+    if name=="WoWGoldWindow" then panel=o end
     frames[#frames+1]=o
     return o
 end
@@ -68,13 +70,33 @@ C_AuctionHouse={
     GetCommoditySearchResultInfo=function(id) return {itemID=id,quantity=1000,unitPrice=500} end
 }
 local root="addon/WoWGoldProbe/"
-for line in io.lines(root.."WoWGoldProbe.toc") do
-    local file=line:match("^([%w]+%.lua)")
-    if file then assert(loadfile(root..file))("WoWGoldProbe",G) end
+local function login(reload)
+    G, frames, queue, UISpecialFrames, SlashCmdList = {}, {}, {}, {}, {}
+    for line in io.lines(root.."WoWGoldProbe.toc") do
+        local file=line:match("^([%w]+%.lua)")
+        if file then assert(loadfile(root..file))("WoWGoldProbe",G) end
+    end
+    assert(#G.routes>1000)
+    event("PLAYER_LOGIN")
+    event("PLAYER_ENTERING_WORLD",not reload,reload)
+    drain()
 end
-assert(#G.routes>1000)
-event("PLAYER_LOGIN")
-drain()
+local function copySaved(value)
+    if type(value)~="table" then
+        assert(type(value)=="number" or type(value)=="string" or type(value)=="boolean")
+        return value
+    end
+    local out={}
+    for k,v in pairs(value) do out[k]=copySaved(v) end
+    return out
+end
+local function reload()
+    event("PLAYER_LOGOUT")
+    WoWGoldCharacter=copySaved(WoWGoldCharacter)
+    WoWGoldProbeDB=copySaved(WoWGoldProbeDB)
+    login(true)
+end
+login(false)
 SlashCmdList.WOWGOLDSCAN()
 assert(calls==0)
 event("AUCTION_HOUSE_SHOW")
@@ -93,6 +115,38 @@ assert(plan.best.n==50)
 assert(plan.best.net==50*(11585-16*450-2*680-2*525-2*504))
 assert(plan.first.n==21 and plan.preferred.n==32)
 assert(plan.best.steps[1][2]==100 and plan.best.steps[2][2]==50)
+-- Clear every runtime table and load the real TOC again. Only SavedVariables survive.
+local stamp=G.scanTime
+local oldBooks=G.books
+local before=WoWGoldProbeDB.lastScan
+G.lotMode="best"
+now=now+30
+zone=1446
+reload()
+assert(G.restored and G.scanTime==stamp and G.rows==8 and panel:IsShown(),G.status)
+assert(G.books~=oldBooks and calls==1 and WoWGoldProbeDB.lastScan==before)
+assert(G.lotMode=="best" and G.results[1].best.net==plan.best.net)
+assert(WoWGoldProbeDB["S:8212"]=="11585|"..stamp.."|71000","restore refreshed an old payout's timestamp")
+for id,old in pairs(oldBooks) do
+    for _,field in ipairs({"prices","ends","costs"}) do
+        assert(table.concat(old[field],",")==table.concat(G.books[id][field],","))
+    end
+end
+-- Re-running with a different available balance must reprice, not replay old recommendations.
+cash=200000
+reload()
+assert(#G.results==0 and calls==1 and G.books[6450].qty==3792)
+cash=1000000
+payouts[8212]=5000
+G.recalculate()
+drain()
+assert(#G.results==0 and G.scanTime==stamp and calls==1,"recalculate ignored changed vendor value")
+payouts[8212]=11585
+G.recalculate()
+drain()
+assert(G.results[1].best.net==plan.best.net and calls==1)
+zone=1453
+event("AUCTION_HOUSE_SHOW")
 SlashCmdList.WOWGOLDPLAN("1")
 SlashCmdList.WOWGOLDNEXT()
 event("COMMODITY_SEARCH_RESULTS_UPDATED",4304)
@@ -124,13 +178,45 @@ now=now+901
 G.scan()
 assert(calls==2)
 event("AUCTION_HOUSE_CLOSED")
-assert(not G.busy)
+assert(not G.busy and G.scanTime==stamp and G.books[6450].qty==3792)
 event("AUCTION_HOUSE_SHOW")
 now=now+901
 G.scan()
 for _,p in ipairs(queue) do if p[1]==600 then p[2]() end end
 assert(not G.busy and G.status:find("timed out"))
 drain()
+cash=1000000
+reload()
+assert(G.restored and G.scanTime==stamp and calls==3,"lost good data on timeout")
+event("AUCTION_HOUSE_SHOW")
+now=now+901
+rows={{6450,500,100}}
+G.scan()
+event("REPLICATE_ITEM_LIST_UPDATE")
+drain()
+assert(calls==4 and not G.restored and not G.books[8212] and G.rows==1)
+local latest=copySaved(WoWGoldCharacter)
+login(false)
+assert(not panel:IsShown() and G.restored and G.rows==1 and G.books[6450].qty==500)
+assert(G.scanTime==now and calls==4 and G.results[1].best.net==50000)
+for _,damage in ipairs({
+    function(s) s.version=999 end,
+    function(s) s.build="old" end,
+    function(s) s.market="us-2-117" end,
+    function(s) s.stamp=now-7200 end,
+    function(s) s.stamp=now+1 end,
+    function(s) s.tiers[6450]="100:500,garbage" end,
+    function(s) s.tiers[6450]="109:3,100:2," end,
+    function(s) s.tiers[6450]=nil end,
+}) do
+    WoWGoldCharacter=copySaved(latest)
+    damage(WoWGoldCharacter.scan)
+    login(false)
+    assert(not G.books and not WoWGoldCharacter.scan and calls==4,G.status)
+end
+WoWGoldCharacter={}
+login(false)
+assert(not G.books and calls==4,"cross-character data leak")
 local x,ah,npc=G.quote(G.curve({[45]=3,[200]=8}),{100,2},6)
 assert(x==290 and ah==2 and npc==4)
 print("In-game smoke checks passed")

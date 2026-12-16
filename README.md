@@ -32,11 +32,19 @@ python3 profit.py install-probe
 1. Enable **WoWGold | Alliance vendor scanner** in the character select AddOns menu. If it is missing, check that the installed path ends in `AddOns/WoWGoldProbe/WoWGoldProbe.toc`.
 2. Log in or use `/reload`. If WoW has not discovered the add-on, restart the client. Open your own profession panels once to let the add-on observe learned outputs where the client exposes them.
 3. Visit **Stormwind, Ironforge or Darnassus** on US Normal Alliance. Open the auctioneer window yourself, then type `/wgscan`. You can also open `/wg` and click **Scan AH**. The panel is movable. Keep the auction house open while the scanner waits for data and reads rows.
-4. Start with **Min 2g**, **Goal 3g** and a realistic gold cap. A blank or zero cap uses your current gold. Cycle the scope button through **All**, **Direct**, **Learned** and the individual professions. Click **Recalculate** after editing amounts. It reuses the last in-memory scan.
+4. Start with **Min 2g**, **Goal 3g** and a realistic gold cap. A blank or zero cap uses your current gold. Cycle the scope button through **All**, **Direct**, **Learned** and the individual professions. Click **Recalculate** after editing amounts. It reuses the last completed scan.
 5. Pick a result. The left list ranks by maximum projected batch profit. The right panel starts with the smallest batch that meets the goal or, failing that, the minimum. Cycle **Goal lot**, **Min lot** and **Best lot** to see the trade-off between gold invested, crafting time and profit.
 6. **Check the quantities and final prices.** Use **Print full plan** for a long list. Search for each material in the normal AH window. For a selected plan, a complete commodity search can trigger a chat comparison of visible stock with the planned cost. The server’s final purchase quote can still change. A line marked NPC is purchased from a merchant. An asterisk means the program used the bundled reference price.
 7. Buy only the batch you approve. Collect purchases from the mailbox. Follow the craft steps from top to bottom, check the actual output of a small test craft, and use the normal merchant window to sell. Keep equipment unequipped and undamaged if that matters to its sell price.
-8. Leave the report open or type `/wg` again after leaving the AH. The in-memory results survive closing the AH. Logging out or reloading clears the live market scan and flushes the saved observations to disk. No reload is needed to calculate live results.
+8. Leave the report open or type `/wg` again after leaving the AH. The most recent completed scan survives `/reload` and logout on this character for up to two hours from the original scan.
+
+### Testing an update with real auction data
+
+After installing version 0.3.0 or later, complete one `/wgscan`. Earlier versions did not save the price levels. Leave the panel open, copy your changed Lua files into the installed folder and run `/reload`. The panel should reopen, show **Saved scan** and keep the original scan age. WoWGold reruns the current calculator on the saved price levels and restores the selected item and lot size mode when still available. A normal login restores the data with the panel closed. Type `/wg` to see it.
+
+Only `/wgscan` and **Scan AH** request market data. `/wgrecalc` or **Recalculate** refreshes NPC values and uses your current money, recipes and settings against the existing auction prices. You can do that away from the auctioneer. Neither reloading nor recalculating renews the timestamp or resets the scan cooldown.
+
+WoW writes the per-character `WoWGoldCharacter.scan` to [SavedVariables](https://warcraft.wiki.gg/wiki/Saved_Variables) during UI reload and logout. The snapshot contains item IDs, price tiers, quantities and validation metadata. The add-on ignores expired, malformed, wrong-market and incompatible client-build snapshots. A failed or interrupted scan preserves the last completed one. The data stays on the machine that recorded it. Before buying, check the current quote because other players can buy or cancel listings while you edit.
 
 No other add-on needs to be changed. Disable WoWGold from the AddOns menu to stop using it.
 
@@ -48,7 +56,7 @@ Put any single command in a normal WoW macro and drag it to an action bar if you
 | --- | --- |
 | `/wgscan` | Open the panel and request a full scan at the open Alliance AH. |
 | `/wg` | Show or hide the panel. Use the panel for settings and the Stop button. |
-| `/wgrecalc` | Recompute from the last completed in-memory market data. |
+| `/wgrecalc` | Reprice the last completed or restored scan with current NPC lookups and available gold. |
 | `/wgplan` | Print the numbered plans. This resets the chat shopping cursor. |
 | `/wgplan 1` | Select the first plan and print its full shopping and crafting steps. |
 | `/wgnext` | Read out the next shopping line. It advances the list without purchasing anything. |
@@ -189,7 +197,7 @@ python profit.py scan --offline
 
 For developers with the reference Lua 5.1 interpreter, run `lua tests/game_smoke.lua` and `python tests/compare_engines.py lua` from this directory. The smoke harness supplies fake WoW events. The cross-check compares the two engines against the same cached books and a 2,000g test budget. WoW supplies its own Lua interpreter during play.
 
-The live client still needs a smoke test. Start with a low cap, check that the full scan completes, compare one visible stack total, confirm one actual vendor price and one recipe yield, then check the saved activity after a UI reload. Verify that a visited merchant’s pack price is the expected amount. If the API changes, confirm the TOC interface and review [the Forever UI definitions](https://github.com/Gethe/wow-ui-source/tree/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated).
+The live client still needs a smoke test. Start with a low cap, check that the full scan completes, compare one visible stack total, confirm one actual vendor price and one recipe yield, then check the saved activity after a UI reload. Verify that the panel reopens with the original scan age and can recalculate during cooldown. Check that a visited merchant’s pack price is the expected amount. If the API changes, confirm the TOC interface and review [the Forever UI definitions](https://github.com/Gethe/wow-ui-source/tree/forever/Interface/AddOns/Blizzard_APIDocumentationGenerated).
 
 ## Full development plan
 

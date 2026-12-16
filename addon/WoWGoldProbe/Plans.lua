@@ -1,9 +1,10 @@
 -- Chat-only plan viewer. Observe results of searches the player performs.
 local _, data = ...
+data.scanLifetime = 2*60*60
 local plans = data.plans or {}
 local current, cursor, prices = nil, 0, {}
 function data.publish(nextPlans,stamp)
-    plans, data.snapshot, data.maxAge = nextPlans, stamp, 7200
+    plans, data.snapshot, data.maxAge = nextPlans, stamp, data.scanLifetime
     current, cursor, prices = nil, 0, {}
 end
 function data.select(lot)
@@ -20,11 +21,11 @@ end
 data.coins, data.name = coins, item
 local function stale()
     local age = GetServerTime() - (data.snapshot or 0)
-    return age < 0 or age > (data.maxAge or 7200)
+    return age < 0 or age >= (data.maxAge or data.scanLifetime)
 end
 local function check(plan)
     if stale() then
-        print("WoWGold: expired plan. Refresh on desktop, sync and /reload.")
+        print("WoWGold: expired plan. Use /wgscan at the Alliance AH.")
         return false
     end
     local name, _, _, _, _, _, _, _, _, _, sell = C_Item.GetItemInfo(plan.item)
@@ -45,8 +46,8 @@ SLASH_WOWGOLDPLAN1 = "/wgplan"
 SlashCmdList.WOWGOLDPLAN = function(message)
     local index = tonumber(message)
     current, cursor, prices = nil, 0, {}
-    if #plans == 0 then print("WoWGold: no matching lots. Check your desktop report.") return end
-    if stale() then print("WoWGold: plans expired. Refresh, sync and /reload.") return end
+    if #plans == 0 then print("WoWGold: no matching lots. Open /wg to check the scan.") return end
+    if stale() then print("WoWGold: plans expired. Use /wgscan at the Alliance AH.") return end
     if not index or not plans[index] then
         print("WoWGold | US Normal Alliance only. Select with /wgplan 1")
         for i,p in ipairs(plans) do
