@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: WoWGold | Alliance vendor scanner
 ## Notes: Scan the AH and calculate vendor batches in game. /wgscan
-## Version: 0.3.0
+## Version: 0.4.0
 ## SavedVariables: WoWGoldProbeDB
 ## SavedVariablesPerCharacter: WoWGoldCharacter
 Catalog.lua

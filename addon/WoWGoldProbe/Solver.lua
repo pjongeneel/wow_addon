@@ -71,17 +71,17 @@ end
 local function expand(path,n,relax,yields,details)
     local needs, work = {}, {}
     local out=G.recipes[path[1]][1]
-    needs[out]=n*(yields[out] or G.recipes[path[1]][2])
+    needs[out]=n*(yields[path[1]] or G.recipes[path[1]][2])
     for i,rid in ipairs(path) do
         local r=G.recipes[rid]
-        local times=needs[r[1]]/(yields[r[1]] or r[2])
+        local times=needs[r[1]]/(yields[rid] or r[2])
         if not relax then times=ceil(times) end
         needs[r[1]]=nil
         for j=1,#r[4],2 do
             local id=r[4][j]
             needs[id]=(needs[id] or 0)+r[4][j+1]*times
         end
-        if details then work[#path-i+1]={r[1],times,rid} end
+        if details then work[#path-i+1]={r[1],times,rid,yields[rid] or r[2]} end
     end
     return needs,work
 end
@@ -105,10 +105,14 @@ end
 function G.solve(books,sell,offers,opt,tick)
     tick=tick or function() end
     local groups={}
+    local stats={overBudget=0,below=0,unlearned=0,noStock=0,uncertain=0,margin=0}
     local yields=opt.yields or {}
     local function consider(id,prof,path,n,spent,units)
         local net=units*sell[id]-spent
-        if net<opt.minimum or spent>opt.budget then return end
+        if net<opt.minimum then
+            stats.below=max(stats.below,net)
+            return
+        end
         local key=path and path[1] or -id
         local group=groups[key]
         if not group then
@@ -124,7 +128,8 @@ function G.solve(books,sell,offers,opt,tick)
                 -- The marginal gain decreases with each higher price level.
                 for n=1,min(c.qty,opt.limit) do
                     local cost=ahCost(c,n)
-                    if cost>opt.budget or cost-ahCost(c,n-1)>=p then break end
+                    if cost-ahCost(c,n-1)>=p then break end
+                    if cost>opt.budget then stats.overBudget=stats.overBudget+1 break end
                     consider(id,"Direct",nil,n,cost,n)
                     if n%80==0 then tick() end
                 end
@@ -136,11 +141,22 @@ function G.solve(books,sell,offers,opt,tick)
         for _,path in ipairs(G.routes) do
             local root=G.recipes[path[1]]
             local out,prof=root[1],root[3]
-            local qty=yields[out] or root[2]
+            local qty=yields[path[1]] or root[2]
             local possible=sell[out] and sell[out]>0 and (not opt.prof or opt.prof==prof)
-            if possible and opt.learned then
+            if possible then
                 for _,rid in ipairs(path) do
-                    if not opt.learned[G.recipes[rid][1]] then possible=false break end
+                    local recipe=G.recipes[rid]
+                    if opt.learned and (not opt.learned[recipe[1]] or
+                            (opt.byOutput and #opt.byOutput[recipe[1]]>1 and opt.learnedRecipes[rid]~=recipe[1])) then
+                        stats.unlearned=stats.unlearned+1
+                        possible=false
+                        break
+                    end
+                    if (yields[rid] or recipe[2])<=0 then
+                        stats.uncertain=stats.uncertain+1
+                        possible=false
+                        break
+                    end
                 end
             end
             if possible then
@@ -157,11 +173,18 @@ function G.solve(books,sell,offers,opt,tick)
                     lower=lower+n*price
                 end
                 local ceiling=qty*sell[out]-lower
-                if ceiling>0 and ceiling*limit+0.00001>=opt.minimum then
+                if limit==0 then
+                    stats.noStock=stats.noStock+1
+                elseif ceiling<=0 then
+                    stats.margin=stats.margin+1
+                elseif ceiling*limit+0.00001<opt.minimum then
+                    stats.lowCeiling=true
+                else
                     for n=1,limit do
                         local basket=expand(path,n,false,yields)
                         local cost=materialCost(basket,books,offers)
-                        if not cost or cost>opt.budget then break end
+                        if not cost then stats.noStock=stats.noStock+1 break end
+                        if cost>opt.budget then stats.overBudget=stats.overBudget+1 break end
                         consider(out,prof,path,n,cost,n*qty)
                         if n%40==0 then tick() end
                     end
@@ -180,12 +203,29 @@ function G.solve(books,sell,offers,opt,tick)
                 if lot.plan then
                     local needs,work=expand(lot.plan,lot.n,false,yields,true)
                     lot.spent,lot.inputs=materialCost(needs,books,offers,true)
-                    lot.steps,lot.units=work,work[#work][2]*(yields[id] or G.recipes[lot.plan[1]][2])
+                    lot.steps,lot.units=work,lot.n*work[#work][4]
+                    for _,step in ipairs(work) do
+                        local rid=step[3]
+                        local range=opt.ranges and opt.ranges[rid]
+                        if range then
+                            step[5]=range.max
+                            if range.max>step[4] then lot.variable=true end
+                        else
+                            lot.estimatedYield=true
+                            if rid==2442 then lot.disputed=true end
+                        end
+                    end
+                    lot.maxUnits=lot.n*(work[#work][5] or work[#work][4])
                 else
                     lot.spent=ahCost(books[id],lot.n)
                     lot.steps,lot.units={},lot.n
                     lot.inputs={{id,lot.n,0,lot.spent,lot.spent,false}}
                 end
+                for _,x in ipairs(lot.inputs) do
+                    if x[6] then lot.estimatedShop=true end
+                end
+                lot.payoutSource=opt.sources and opt.sources[id] or "catalog"
+                lot.verifiedInputs=lot.payoutSource=="client" and not lot.estimatedYield and not lot.estimatedShop
             end
         end
         result[#result+1]=group
@@ -194,5 +234,5 @@ function G.solve(books,sell,offers,opt,tick)
         if a.best.net==b.best.net then return a.item<b.item end
         return a.best.net>b.best.net
     end)
-    return result
+    return result,stats
 end

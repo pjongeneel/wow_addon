@@ -15,6 +15,8 @@ from market import positive
 HOLD = {
     **{n: "Reported December dungeon drop repricing" for n in
        (273125, 273127, 273128, 273129, 273130, 273131)},
+    **{n: "Public and client payouts disagreed in build 71427" for n in
+       (1936, 1951, 10623, 16692, 16697, 263936, 273916)},
     18340: "Eidolon Talisman vendor prices disagree",
     279271: "Felblood Soul Bag vendor prices disagree",
 }
@@ -107,6 +109,8 @@ class Recipe:
     output: int
     qty: int
     parts: tuple
+    maximum: int | None = None
+    source: str = "catalog"
 
 
 @dataclass(frozen=True)
@@ -149,11 +153,11 @@ def topological(root, chosen):
 
 
 class Model:
-    def __init__(self, m, catalog, cfg, checks=None, now=None):
+    def __init__(self, m, catalog, cfg, checks=None, now=None, *, include_uncertain=False):
         self.stamp = m["t"]
         self.cfg = cfg
         self.names, self.payouts, self.holds = {}, {}, {}
-        self.checked = set()
+        self.checked, self.conflicts = set(), set()
         self.asks, self.offers, self.supply, self.depth = {}, {}, {}, {}
         self.reasons = Counter()
         self.recipes, self.makers = {}, defaultdict(list)
@@ -162,8 +166,12 @@ class Model:
         for it in list(catalog["items"].values())+m["items"]:
             k = it["id"]
             self.names[k] = it.get("name") or f"Item #{k}"
-            if positive(it.get("sell")):
+            if type(it.get("sell")) is int and it["sell"] >= 0:
+                if k in self.payouts and self.payouts[k] != it["sell"]:
+                    self.holds[k] = "Public NPC prices disagree"
                 self.payouts[k] = it["sell"]
+        public = self.payouts
+        self.payouts = {k: p for k, p in public.items() if p > 0}
         for k,why in HOLD.items():
             if k in self.names:
                 self.holds[k] = why
@@ -176,6 +184,8 @@ class Model:
                 continue
             self.holds.pop(k, None)
             price = rec["copper"]
+            if k in public and price != public[k]:
+                self.conflicts.add(k)
             if price == 0:
                 self.holds[k] = "Locally marked unsellable"
             elif positive(price):
@@ -207,9 +217,15 @@ class Model:
         profs = {p.casefold() for p in cfg["professions"]}
         for x in catalog["recipes"]:
             cat = (x["cat"] or "").casefold()
+            key = str(x["id"])
+            observed = cfg.get("client_yields", {}).get(key)
+            if observed and observed["item"] != x["item"]:
+                observed = None
+            uncertain = not positive(x["qty"]) and not observed and key not in cfg.get("recipe_yields", {})
+            gated = include_uncertain and type(x["qty"]) is float and x["qty"] > 0
             if "season of discovery" in cat:
                 self.reasons["other game mode"] += 1
-            elif not positive(x["item"]) or not positive(x["qty"]) or not x["r"] or any(
+            elif not positive(x["item"]) or (uncertain and not gated) or not x["r"] or any(
                     not positive(k) or not positive(q) for k,q in x["r"]):
                 self.reasons["missing or uncertain amounts"] += 1
             elif ("transmut" in cat or x["name"].casefold().startswith("transmute")
@@ -219,11 +235,21 @@ class Model:
                   or (profs and x["prof"].casefold() not in profs)):
                 self.reasons["user filters"] += 1
             else:
-                qty = cfg.get("recipe_yields", {}).get(str(x["id"]), x["qty"])
-                if not positive(qty):
-                    raise ValueError("Use a positive integer for recipe output count")
+                qty, high, source = x["qty"], None, "catalog"
+                if observed:
+                    qty, high, source = observed["min"], observed["max"], "client"
+                    if not positive(qty) or not positive(high) or high < qty:
+                        raise ValueError("Invalid client output range")
+                elif key in cfg.get("recipe_yields", {}):
+                    qty, source = cfg["recipe_yields"][key], "manual"
+                    if not positive(qty):
+                        raise ValueError("Use a positive integer for recipe output count")
+                elif uncertain:
+                    qty = 0  # Disabled in Lua until a learned schematic supplies a range.
+                elif x["id"] == 2442:
+                    source = "disputed catalog"
                 r = Recipe(x["id"], x["name"], x["prof"], x["item"], qty,
-                           tuple(map(tuple,x["r"])))
+                           tuple(map(tuple,x["r"])), high, source)
                 self.recipes[r.id] = r
                 self.makers[r.output].append(r)
 
@@ -386,7 +412,8 @@ class Model:
             return None
         gain, runs, spend, proceeds, needs, work, fills = best
         k = route.item
-        steps = [{"id":s.id, "name":s.name, "crafts":work[s.id], "output":s.qty*work[s.id]}
+        steps = [{"id":s.id, "name":s.name, "crafts":work[s.id], "output":s.qty*work[s.id],
+                  "minimum_per_run":s.qty, "maximum_per_run":s.maximum, "source":s.source}
                  for s in reversed(route.steps)]
         lines = []
         for i,f in sorted(fills.items()):
@@ -398,6 +425,7 @@ class Model:
                     recipe=route.steps[0].id if steps else 0, runs=runs, units=runs*route.yield_per,
                     sell=self.payouts[k], spent=spend, payout=proceeds, profit=gain,
                     expenses=expenses, first=first, preferred=target, checked=k in self.checked,
+                    conflict=k in self.conflicts,
                     approx=any(f.approx for f in fills.values()), steps=steps, inputs=lines)
 
 

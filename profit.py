@@ -118,7 +118,7 @@ def run(args, *, cached_only=False):
     opts = options(args,cfg)
     feed = Feed(offline=args.offline or cached_only)
     m, cat = feed.load()
-    checks,offers,events = probe.read_probe(cfg)
+    checks,offers,events,cfg["client_yields"] = probe.read_probe(cfg)
     if events and args.cmd != "item":
         probe.save_activity(events,reports.OUT/"activity.csv")
         print(f"Probe activity: {len(events)} observations. Cash rows can overlap sale matches.")

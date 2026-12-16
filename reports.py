@@ -15,9 +15,27 @@ OUT = ROOT / "reports"
 DB = DATA / "history.sqlite3"
 
 
+def yield_text(step):
+    lo, hi = step["minimum_per_run"], step["maximum_per_run"]
+    units = f"{lo}–{hi}" if hi and hi != lo else str(lo)
+    return f'{units} per run ({step["source"]})'
+
+
 def grade(r):
-    return ("client or manual" if r["checked"] else "feed only") + " / " + (
-        "estimated depth" if r["approx"] else "quoted levels")
+    source = "client or manual" if r["checked"] else "feed only"
+    if r["conflict"]:
+        source += ", payout conflict"
+    basis = "estimated depth" if r["approx"] else "quoted levels"
+    steps = r["steps"]
+    if any(s["source"]=="disputed catalog" for s in steps):
+        basis += " / disputed yield"
+    elif any(s["source"]!="client" for s in steps):
+        basis += " / estimated yield"
+    elif any(s["maximum_per_run"]!=s["minimum_per_run"] for s in steps):
+        basis += " / minimum yield"
+    elif steps:
+        basis += " / client yield"
+    return source + " / " + basis
 
 
 def detail(r):
@@ -60,7 +78,7 @@ def console(info, rows, limit):
             for line in detail(r):
                 print("  ",line)
             for step in r["steps"]:
-                print(f'   Craft {step["crafts"]}x {step["name"]} (recipe {step["id"]})')
+                print(f'   Craft {step["crafts"]}x {step["name"]} (recipe {step["id"]}) {yield_text(step)}')
         else:
             for key,label in [("minimum_lot","First qualifying"),("preferred_lot","First preferred")]:
                 lot = r.get(key)
@@ -112,7 +130,7 @@ def csv_text(info, rows):
     out = csv.writer(stream)
     out.writerow(["snapshot_utc","market","item_id","item","profession","recipe_id","lot",
                   "runs","units","total_cost_c","unit_vendor_c","vendor_total_c","net_c",
-                  "meets_minimum","price_check","depth","inputs","crafts"])
+                  "meets_minimum","price_check","depth","inputs","crafts","basis"])
     for row in rows:
         for kind,lot in [("smallest minimum",row.get("minimum_lot")),
                          ("smallest preferred",row.get("preferred_lot")),("best modeled",row)]:
@@ -122,7 +140,7 @@ def csv_text(info, rows):
                      lot["recipe"],kind,lot["runs"],lot["units"],lot["spent"],lot["sell"],
                      lot["payout"],lot["profit"],lot["profit"]>=info["options"]["minimum"],
                      "local" if lot["checked"] else "feed","estimated" if lot["approx"] else "quoted",
-                     " | ".join(detail(lot)), " | ".join(f'{s["crafts"]} x {s["name"]}' for s in lot["steps"])]
+                     " | ".join(detail(lot)), " | ".join(f'{s["crafts"]} x {s["name"]} {yield_text(s)}' for s in lot["steps"]), grade(lot)]
             out.writerow(["'"+x if isinstance(x,str) and x.lstrip().startswith(("=","+","-","@")) else x for x in attrs])
     return "\ufeff"+stream.getvalue()
 
@@ -146,10 +164,10 @@ def lot_html(lot, title, target):
         lines.append(f'<li><div><b>{esc(i["name"])}</b> · {" + ".join(parts)}{levels}</div><b>{coins(i["cost"])}</b></li>')
     if lot["expenses"]:
         lines.append(f'<li>Other expenses<b>{coins(lot["expenses"])}</b></li>')
-    work = " → ".join(f'{s["crafts"]:,} × {esc(s["name"])} <small>#{s["id"]}</small>' for s in lot["steps"])
+    work = " → ".join(f'{s["crafts"]:,} × {esc(s["name"])} <small>#{s["id"]} · {esc(yield_text(s))}</small>' for s in lot["steps"])
     if work:
         work = '<p class="recipe">'+work+'</p>'
-    return f'''<div class="lot"><h4>{esc(title)}</h4>
+    return f'''<div class="lot"><h4>{esc(title)}</h4><small>{esc(grade(lot))}</small>
     <div class="price">{lot["runs"]:,} {action} <strong>+{coins(lot["profit"])}</strong></div>
     <p>{coins(lot["spent"])} spent · {roi:.1f}% return</p>
     <ul>{"".join(lines)}</ul>{work}
@@ -173,8 +191,7 @@ def dashboard(info,rows):
                 lots.append(lot_html(lot,title,target))
         display = r["preferred_lot"] or r["minimum_lot"] or r
         lot_type = "First preferred" if r["preferred_lot"] else "First qualifying" if r["minimum_lot"] else "Best lot"
-        badges = ("Local payout" if display["checked"] else "Check payout") + " · " + (
-            "Estimated depth" if display["approx"] else "Quoted levels")
+        badges = esc(grade(display))
         return f'''<details class="entry"><summary><div><b>{esc(r["name"])}</b>
         <small>{esc(r["profession"])} · #{r["item"]}</small></div>
         <div>{display["runs"]:,}<small>{lot_type}</small></div><div>{coins(display["spent"])}<small>Total cost</small></div>

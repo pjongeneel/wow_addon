@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from build_catalog import sell_prices
 from engine import Model, Supply, coins, money, solve
 from market import Feed, check_market, check_book, dump, read
 import package_addon
@@ -102,6 +103,55 @@ class Costs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Feed(Path(t),True).cached("missing","/",3600,lambda d:None)
             self.assertEqual(get.call_count,1)
+
+
+class ReferenceData(unittest.TestCase):
+    def test_vendor_catalog_preserves_zero_and_holds_conflicts(self):
+        market = {"items":[dict(id=1, sell=0), dict(id=2, sell=200), dict(id=3, sell=None),
+                           dict(id=4, sell=100, buy=500)]}
+        catalog = {"items":{"2":dict(id=2, sell=201), "5":dict(id=5, sell=1)}}
+        self.assertEqual(sell_prices(market, catalog), ({1:0, 4:100, 5:1}, {2}))
+        for value in (-1, True, 1.25, "100"):
+            with self.assertRaises(ValueError):
+                sell_prices({"items":[dict(id=4, sell=value)]}, catalog)
+
+    def test_output_ranges_from_saved_build(self):
+        text = """
+        ["build"] = "71427",
+        ["Y:101"] = "201|2|4|71427",
+        ["Y:102"] = "202|3|3|71000",
+        ["Y:103"] = "203|0|2|71427",
+        ["Y:104"] = "204|4|3|71427",
+        ["Y:105"] = "205|1|1|71427", do_something()
+        """
+        self.assertEqual(probe.parse_yields(text), {"101":{"item":201,"min":2,"max":4}})
+
+    def test_client_minima_flow_through_subcrafts_and_reports(self):
+        observed = {"1":dict(item=2, min=2, max=5), "2":dict(item=3, min=1, max=4)}
+        recipes = [rec(1,2,[(1,3)],2.5), rec(2,3,[(2,5)],4)]
+        db = setup({1:[(10,500)]},{3:100},recipes,client_yields=observed)
+        lot = run(db, item=3, qty=3)[0]
+        self.assertEqual((lot["units"],lot["spent"],lot["profit"]), (3,240,60))
+        self.assertEqual(lot["steps"][0]["crafts"], 8)
+        self.assertIn("minimum yield", reports.grade(lot))
+        self.assertIn("1–4 per run (client)", reports.lot_html(lot,"Test",10))
+        observed["1"]["item"] = 999
+        self.assertEqual(run(setup({1:[(10,500)]},{3:100},recipes,client_yields=observed)), [])
+
+    def test_public_quantity_is_estimated_and_dispute_labeled(self):
+        db = setup({1:[(5,100)]}, {2:100}, [rec(2442,2,[(1,2)],4)])
+        lot = run(db, item=2, qty=3)[0]
+        self.assertEqual(lot["units"], 12)
+        self.assertIn("disputed yield", reports.grade(lot))
+        self.assertNotIn("2442", profit.settings()["recipe_yields"])
+
+    def test_conflicting_client_payout_is_labeled(self):
+        db = setup({1936:[(1,5)]},{1936:1113})
+        self.assertEqual(run(db), [])
+        db = setup({1936:[(1,5)]},{1936:1113},checks={"1936":dict(copper=1291,timestamp=199999)})
+        lot = run(db)[0]
+        self.assertEqual(lot["sell"], 1291)
+        self.assertIn("payout conflict", reports.grade(lot))
 
 
 class Batches(unittest.TestCase):

@@ -1,6 +1,6 @@
 local _,G=...
 local win=CreateFrame("Frame","WoWGoldWindow",UIParent,"BackdropTemplate")
-win:SetSize(792,548)
+win:SetSize(792,580)
 win:SetPoint("CENTER")
 win:SetFrameStrata("DIALOG")
 win:SetClampedToScreen(true)
@@ -36,8 +36,7 @@ local function input(x,y,w)
     edit:SetPoint("TOPLEFT",x,-y)
     edit:SetSize(w,25)
     edit:SetAutoFocus(false)
-    edit:SetNumeric(true)
-    edit:SetMaxLetters(7)
+    edit:SetMaxLetters(18)
     edit:SetScript("OnEscapePressed",function(self) self:ClearFocus() end)
     edit:SetScript("OnEnterPressed",function(self) self:ClearFocus() end)
     return edit
@@ -58,26 +57,56 @@ local function rotate(list,value)
     return list[1]
 end
 
+-- Bare numbers preserve the original whole-gold fields. Parse in copper
+-- without floating-point rounding or silently accepting malformed input.
+local function amount(text)
+    text=text:lower():gsub("%s+","")
+    if text:match("^%d+$") then text=text.."g" end
+    local value,previous,offset=0,10001,1
+    local units={g=10000,s=100,c=1}
+    for at,n,u,following in text:gmatch("()(%d+)([gsc])()") do
+        if at~=offset or units[u]>=previous then return end
+        value=value+tonumber(n)*units[u]
+        previous,offset=units[u],following
+    end
+    if offset==#text+1 and offset>1 and value<=99999999999 then return value end
+end
+G.parseAmount=amount
+local function compact(n)
+    if not n then return "" end
+    local g,s,c=math.floor(n/10000),math.floor(n/100)%100,n%100
+    return (g>0 and g.."g" or "")..(s>0 and s.."s" or "")..(c>0 and c.."c" or "")
+end
 local scope
-local minBox=input(417,93,50)
-local goalBox=input(492,93,50)
-local budgetBox=input(568,93,85)
-label(win,412,78,70,16,"GameFontNormalSmall"):SetText("Min (g)")
-label(win,486,78,70,16,"GameFontNormalSmall"):SetText("Goal (g)")
-label(win,561,78,98,16,"GameFontNormalSmall"):SetText("Cap (g)")
+local minBox=input(387,93,83)
+local goalBox=input(482,93,83)
+local budgetBox=input(577,93,87)
+label(win,382,78,90,16,"GameFontNormalSmall"):SetText("Min (g/s/c)")
+label(win,477,78,90,16,"GameFontNormalSmall"):SetText("Goal (g/s/c)")
+label(win,572,78,96,16,"GameFontNormalSmall"):SetText("Cap (g/s/c)")
+local function fields()
+    minBox:SetText(compact(G.config.minimum))
+    goalBox:SetText(compact(G.config.goal))
+    budgetBox:SetText(compact(G.config.budget))
+end
 local function apply()
+    if G.busy then return false end
     local cfg=G.config
-    cfg.minimum=math.max(1,minBox:GetNumber())*10000
-    cfg.goal=math.max(cfg.minimum,goalBox:GetNumber()*10000)
-    cfg.budget=budgetBox:GetNumber()>0 and budgetBox:GetNumber()*10000 or nil
-    minBox:SetText(tostring(cfg.minimum/10000))
-    goalBox:SetText(tostring(cfg.goal/10000))
+    local minimum,goal=amount(minBox:GetText()),amount(goalBox:GetText())
+    local text=budgetBox:GetText()
+    local cap=text:match("^%s*$") and 0 or amount(text)
+    if not minimum or minimum<1 or not goal or not cap then
+        G.status="Enter amounts like 1g25s or 5c. Min must be at least 1c. Leave Cap blank to use your money."
+        G.refresh()
+        return false
+    end
+    cfg.minimum,cfg.goal,cfg.budget=minimum,math.max(minimum,goal),cap>0 and cap or nil
     WoWGoldCharacter.settings=cfg
+    fields()
+    return true
 end
 local function show()
-    minBox:SetText(tostring(G.config.minimum/10000))
-    goalBox:SetText(tostring(G.config.goal/10000))
-    budgetBox:SetText(G.config.budget and tostring(G.config.budget/10000) or "")
+    fields()
     win:Show()
     G.refresh()
 end
@@ -91,15 +120,14 @@ win:SetScript("OnEvent",function(_,event,_,isReload)
         show()
     end
 end)
-button(18,92,100,"Scan AH",function() apply() G.scan() end)
-button(125,92,115,"Recalculate",function() apply() G.recalculate() end)
-scope=button(246,92,150,"All",function()
-    if G.busy then return end
+button(18,92,93,"Scan AH",function() if apply() then G.scan() end end)
+button(115,92,111,"Recalculate",function() if apply() then G.recalculate() end end)
+scope=button(230,92,141,"All",function()
+    if not apply() then return end
     G.config.scope=rotate(scopes,G.config.scope)
-    apply()
     if G.books then G.recalculate() else G.refresh() end
 end)
-button(665,92,110,"Stop",function() if G.busy then G.stop() end end)
+button(671,92,103,"Stop",function() if G.busy then G.stop() end end)
 bar(20,131,752,1)
 bar(342,145,1,340)
 label(win,20,144,310,18,"GameFontNormalSmall"):SetText("RANKED BY BEST BATCH PROFIT")
@@ -107,9 +135,11 @@ local page=label(win,110,463,155,20)
 page:SetJustifyH("CENTER")
 local title=label(win,358,146,410,38,"GameFontNormalLarge")
 local desc=label(win,358,187,410,58)
-local shopping=label(win,358,250,412,190)
+local live=label(win,358,246,412,35,"GameFontHighlightSmall")
+local shopping=label(win,358,281,412,164,"GameFontHighlightSmall")
 shopping:SetSpacing(3)
-local footer=label(win,20,507,752,36,"GameFontHighlightSmall")
+local coverage=label(win,20,506,752,20,"GameFontHighlightSmall")
+local footer=label(win,20,532,752,40,"GameFontHighlightSmall")
 bar(20,496,752,1)
 local buttons={}
 local modes={"preferred","first","best"}
@@ -148,18 +178,13 @@ end)
 button(488,456,128,"Next material",function() SlashCmdList.WOWGOLDNEXT() end)
 button(625,456,149,"Print full plan",function()
     local lot=selected(G.results[G.chosen or 1])
-    if lot then
-        print("WoWGold | "..G.name(lot.item).." x"..lot.units.." | net "..G.coins(lot.net))
-        for _,x in ipairs(lot.inputs) do
-            print(G.name(x[1]).."   AH x"..x[2].." at "..G.coins(x[4]).." total   NPC x"..x[3])
-        end
-        for _,x in ipairs(lot.steps) do print("Craft "..x[2].." times: "..G.name(x[1])) end
-    end
+    if lot then G.printPlan(lot) end
 end)
 local function clipped(x,n) return x:len()>n and x:sub(1,n-2)..".." or x end
 function G.refresh()
     if not win:IsShown() then return end
     message:SetText(G.status)
+    coverage:SetText(G.coverage and G.coverageText or "")
     scope:SetText(G.config.scope)
     G.page=G.page or 1
     local count=#G.results
@@ -172,41 +197,65 @@ function G.refresh()
             if index==G.chosen then b.bg:SetColorTexture(0.1,0.32,0.34,1)
             else b.bg:SetColorTexture(0.09,0.16,0.22,0.94) end
             b.title:SetText(index..". "..clipped(G.name(group.item),34))
-            b.note:SetText(group.prof.."   |cff7be3b9+"..G.coins(group.best.net).."|r   max")
+            b.note:SetText(group.prof.."  |cff7be3b9+"..G.coins(group.best.net).."|r  "..G.grade(group.best))
         else b:Hide() end
     end
     local group=G.results[G.chosen or 1]
     local lot=selected(group)
     local mode=G.lotMode or "preferred"
     modeButton:SetText(modeNames[mode].."  >")
+    live:SetText("")
     if not lot then
-        title:SetText(G.busy and "Analyzing the market" or "No batch selected")
-        desc:SetText("Open the Alliance AH in Stormwind, Ironforge or Darnassus and click Scan AH. Use Recalculate to change thresholds.")
-        shopping:SetText("Leave Cap blank to use your current gold. Cycle All through Direct, Learned and individual professions. Open your profession panels first for Learned mode.")
+        if G.emptyReason and not G.busy then
+            title:SetText("No qualifying batches")
+            desc:SetText("Try a smaller Min or a broader scope. Recalculate uses your saved auctions and NPC prices.")
+            shopping:SetText(G.emptyReason)
+        else
+            title:SetText(G.busy and "Analyzing the market" or "No batch selected")
+            desc:SetText("Open the Alliance AH in Stormwind, Ironforge or Darnassus and click Scan AH. Use Recalculate to change thresholds.")
+            shopping:SetText("Set Min, Goal and Cap in gold, silver or copper. Try 5s or 1g20s5c. Leave Cap blank to use your money. Open your professions for Learned mode.")
+        end
     else
         local actual=group[mode] and mode or "first"
-        title:SetText(G.name(lot.item).." x"..lot.units)
-        desc:SetText(modeNames[actual].."   |cff7be3b9+"..G.coins(lot.net).."|r\nSpend "..G.coins(lot.spent).."     NPC "..G.coins(lot.units*lot.sell).."\n"..lot.prof.."    "..lot.n.." final runs")
+        local units=lot.units
+        if lot.maxUnits and lot.maxUnits>units then units=units.."-"..lot.maxUnits end
+        title:SetText(G.name(lot.item).." x"..units)
+        local flags={lot.payoutSource=="client" and "NPC checked" or
+            lot.payoutSource=="conflict" and "NPC conflict (using client)" or "NPC estimate"}
+        if lot.disputed then flags[#flags+1]="yield disputed"
+        elseif lot.estimatedYield then flags[#flags+1]="yield estimate" end
+        if lot.variable then flags[#flags+1]="min yield" end
+        if lot.estimatedShop then flags[#flags+1]="shop estimate" end
+        desc:SetText(modeNames[actual].."   projected |cff7be3b9+"..G.coins(lot.net).."|r\nSpend "..G.coins(lot.spent)..
+            "   NPC "..G.coins(lot.units*lot.sell).."\n"..table.concat(flags," / "))
+        live:SetText(G.compareText(lot))
         local lines={}
         for _,x in ipairs(lot.inputs) do
-            local text=clipped(G.name(x[1]),23)
-            if x[2]>0 then text=text.."  AH x"..x[2].."  "..G.coins(x[4]) end
-            if x[3]>0 then text=text.."  NPC x"..x[3]..(x[6] and "*" or "") end
+            local text=clipped(G.name(x[1]),22)
+            if x[2]>0 then
+                local quote=G.observation(lot,x)
+                text=text.."  AH x"..x[2].." "..G.coins(x[4])
+                if quote then text=text..(quote.amount and " > "..G.coins(quote.amount) or "  unavailable") end
+            end
+            if x[3]>0 then text=text.."  NPC x"..x[3].." "..G.coins(x[5]-x[4])..(x[6] and "*" or "") end
             lines[#lines+1]=text
         end
-        for _,s in ipairs(lot.steps) do lines[#lines+1]="|cffffd395Craft "..s[2].."x "..G.name(s[1]).."|r" end
-        if #lines>9 then lines[9]="More lines in Print full plan." end
-        shopping:SetText(table.concat(lines,"\n",1,math.min(9,#lines)))
+        for _,step in ipairs(lot.steps) do
+            lines[#lines+1]="|cffffd395Craft "..step[2].."x "..clipped(G.name(step[1]),23).."   "..G.yieldText(step).."|r"
+        end
+        if #lines>8 then lines[8]="More lines in Print full plan." end
+        shopping:SetText(table.concat(lines,"\n",1,math.min(8,#lines)))
     end
     local age=G.scanTime and math.floor((GetServerTime()-G.scanTime)/60)
     local stamp=age and ((G.restored and "Saved scan " or "Scan age ")..age.." min. ") or ""
     if age and (age<0 or age*60>=G.scanLifetime) then stamp="|cffff7755EXPIRED. Scan again.|r " end
-    footer:SetText(stamp.."Cap is limited to current gold. * Catalog shop price. Check yields and live quotes.\nAll shows hypothetical recipes. Learned uses observed outputs. Gold totals exclude time and one-time training costs.")
+    footer:SetText(stamp.."* Catalog shop price. Client checks use base item IDs. Confirm the exact item and final bill.\n"..
+        "Live totals last 60s. A verified projection uses checked inputs. Actual profit depends on your purchases, crafts and sales.")
 end
 local elapsedSinceRefresh=0
 win:SetScript("OnUpdate",function(_,elapsed)
     elapsedSinceRefresh=elapsedSinceRefresh+elapsed
-    if elapsedSinceRefresh>=15 then
+    if elapsedSinceRefresh>=1 then
         elapsedSinceRefresh=0
         if G.scanTime and not G.busy then G.refresh() end
     end
@@ -217,3 +266,5 @@ SLASH_WOWGOLDSCAN1="/wgscan"
 SlashCmdList.WOWGOLDSCAN=function() show() G.scan() end
 SLASH_WOWGOLDRECALC1="/wgrecalc"
 SlashCmdList.WOWGOLDRECALC=function() show() G.recalculate() end
+SLASH_WOWGOLDVERIFY1="/wgverify"
+SlashCmdList.WOWGOLDVERIFY=function() show() G.recalculate(true) end

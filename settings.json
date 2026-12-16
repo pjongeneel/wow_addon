@@ -7,7 +7,7 @@
   "professions": [],
   "known_recipe_ids": [],
   "exclude_recipe_ids": [],
-  "recipe_yields": {"2442": 3},
+  "recipe_yields": {},
   "vendor_buys": true,
   "vendor_offers": {},
   "book_requests": 8,

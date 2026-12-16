@@ -1,22 +1,54 @@
 -- Read-only: no trade, sale, craft, input simulation or AH query calls.
 local addon, shared = ...
 local frame = CreateFrame("Frame")
-local pending, count, loaded = {}, 0, false
+local pending, requested, count, loaded = {}, {}, 0, false
 local _, build = GetBuildInfo()
 build = tostring(build)
 local function readable(value)
     return not issecretvalue or not issecretvalue(value)
 end
 
+shared.readable = readable
+
+-- Same-build checks are reusable across scans and characters, including zero.
+function shared.savedSell(id)
+    local row = WoWGoldProbeDB["S:"..id]
+    if type(row) ~= "string" then return end
+    local price, ts, version = row:match("^(%d+)|(%d+)|(%d+)$")
+    if version == build and tonumber(ts)>0 and tonumber(ts)<=GetServerTime() and tonumber(price)<2^53 then
+        return tonumber(price)
+    end
+    -- A future or malformed record must not silently become usable later.
+    WoWGoldProbeDB["S:"..id]=nil
+end
+
 local function record(id)
     local name, _, _, _, _, _, _, _, _, _, payout = C_Item.GetItemInfo(id)
-    if not readable(name) or not readable(payout) or not name or type(payout) ~= "number" or payout < 0 then return false end
-    WoWGoldProbeDB["S:" .. id] = string.format("%d|%d|%s",payout,GetServerTime(),build)
+    if not readable(name) or not readable(payout) or not name or type(payout) ~= "number" or payout < 0 or payout >= 2^53 or payout ~= math.floor(payout) then return false end
+    WoWGoldProbeDB["S:" .. id] = string.format("%.0f|%d|%s",payout,GetServerTime(),build)
     count = count + 1
-    pending[id] = nil
+    pending[id],requested[id] = nil,nil
     return true
 end
 shared.record = record
+
+-- Register before requesting. An already cached item can complete synchronously.
+-- Share work with desktop watchlists. Only successful, readable responses persist.
+function shared.requestSell(id)
+    if shared.savedSell(id) ~= nil or pending[id] then return end
+    if record(id) or not C_Item.RequestLoadItemDataByID then return end
+    local request = {}
+    pending[id],requested[id] = request,true
+    if not pcall(C_Item.RequestLoadItemDataByID,id) then
+        pending[id],requested[id] = nil,nil
+        return
+    end
+    C_Timer.After(5,function()
+        if pending[id] == request then pending[id] = nil end
+    end)
+end
+
+function shared.waitingForSell(id) return pending[id] ~= nil end
 
 local function begin()
     if loaded then return end
@@ -24,10 +56,14 @@ local function begin()
     WoWGoldProbeDB = WoWGoldProbeDB or {}
     WoWGoldCharacter = WoWGoldCharacter or {}
     if WoWGoldCharacter.build ~= build then
-        WoWGoldCharacter.known = {}
+        WoWGoldCharacter.known, WoWGoldCharacter.ranges, WoWGoldCharacter.offers = {}, {}, {}
+        WoWGoldCharacter.learned = {}
         WoWGoldCharacter.build = build
     end
     WoWGoldCharacter.known = WoWGoldCharacter.known or {}
+    WoWGoldCharacter.ranges = WoWGoldCharacter.ranges or {}
+    WoWGoldCharacter.offers = WoWGoldCharacter.offers or {}
+    WoWGoldCharacter.learned = WoWGoldCharacter.learned or {}
     shared.build = build
     -- A prior build can have stale prices even within a few hours.
     if WoWGoldProbeDB.build ~= build then
@@ -46,14 +82,7 @@ local function begin()
             return
         end
         cursor = cursor + 1
-        local saved = WoWGoldProbeDB["S:" .. id]
-        local ts = saved and tonumber(saved:match("^%d+|(%d+)|"))
-        if ts and GetServerTime()-ts < 3600 then
-            count = count + 1
-        elseif not record(id) then
-            pending[id] = true
-            C_Item.RequestLoadItemDataByID(id)
-        end
+        shared.requestSell(id)
         C_Timer.After(0.12,tick)
     end
     tick()
@@ -70,8 +99,11 @@ local function merchant()
             local link = GetMerchantItemLink(index)
             local id = readable(link) and link and tonumber(link:match("item:(%d+)"))
             if id then
-                WoWGoldProbeDB["B:" .. id] = string.format("%d|%d|%d|%s",
+                -- Merchant discounts belong to the visiting character.
+                local row = string.format("%.0f|%d|%d|%s",
                     info.price,info.stackCount,GetServerTime(),build)
+                WoWGoldCharacter.offers[id] = row
+                WoWGoldProbeDB["B:" .. id] = row
             end
         end
     end
@@ -153,7 +185,21 @@ frame:SetScript("OnEvent",function(_,event,id,success)
     elseif not loaded then
         return
     elseif event == "ITEM_DATA_LOAD_RESULT" then
-        if pending[id] and success then record(id) end
+        -- An event after the wait deadline is still useful on Recalculate.
+        if readable(id) and requested[id] then
+            requested[id]=nil
+            if not success then
+                pending[id]=nil
+            elseif not record(id) then
+                local request=pending[id]
+                C_Timer.After(0.1,function()
+                    if pending[id]==request and shared.savedSell(id)==nil then
+                        pending[id]=nil
+                        record(id)
+                    end
+                end)
+            end
+        end
     elseif event == "MERCHANT_SHOW" then
         local funds = GetMoney()
         merchantCash = readable(funds) and funds or nil
@@ -186,6 +232,17 @@ frame:SetScript("OnEvent",function(_,event,id,success)
 end)
 
 SLASH_WOWGOLDPROBE1 = "/wgcheck"
-SlashCmdList.WOWGOLDPROBE = function()
-    print("WoWGold: " .. count .. " NPC price checks this session. " .. (shared.status or ""))
+SlashCmdList.WOWGOLDPROBE = function(message)
+    local id=tonumber(message)
+    if id and id>0 and id==math.floor(id) then
+        local checked,ref=shared.savedSell(id),shared.vendor[id]
+        local source=checked~=nil and (ref~=nil and ref~=checked and "conflict, using client" or "checked")
+            or shared.hold[id] and "held" or ref~=nil and "estimate" or "missing"
+        local function value(p) return p and shared.coins(p) or "unknown" end
+        print("WoWGold #"..id.."   "..source.."   Client "..value(checked).."   Catalog "..value(ref))
+        return
+    end
+    print("WoWGold: "..count.." NPC checks this session. "..(shared.status or ""))
+    if shared.coverage then print(shared.coverageText) end
+    print("Inspect a payout with /wgcheck ITEM_ID. Retry missing and qualifying estimates with /wgverify.")
 end

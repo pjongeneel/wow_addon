@@ -73,13 +73,29 @@ def saved_file(game=GAME):
     return paths[0] if paths else None
 
 
+YIELD = re.compile(r'^\s*\["Y:(\d+)"\]\s*=\s*"(\d+)\|(\d+)\|(\d+)\|(\d+)",?\s*$')
+
+
+def parse_yields(text):
+    build = BUILD.search(text)
+    result = {}
+    if build:
+        for line in text.splitlines():
+            match = YIELD.fullmatch(line)
+            if match:
+                rid, item, low, high, version = map(int, match.groups())
+                if version == int(build[1]) and rid > 0 and item > 0 and 0 < low <= high < 2**31:
+                    result[str(rid)] = dict(item=item, min=low, max=high)
+    return result
+
+
 def read_probe(cfg):
     f = saved_file()
     if not f:
-        return {}, {}, []
+        return {}, {}, [], {}
     data = f.read_text(encoding="utf-8-sig")
     checks, offers = parse(data, time.time(), cfg["verification_hours"]*3600)
-    return checks, offers, activity(data)
+    return checks, offers, activity(data), parse_yields(data)
 
 
 EVENT = re.compile(r'^\s*\["L:(\d+)"\]\s*=\s*"(commodity|item|crafted|auction_cash|merchant_cash|sale_match)\|(\d+)\|(\d+)\|(-?\d+)\|(\d+)\|(\d+)",?\s*$')
