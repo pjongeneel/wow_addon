@@ -106,7 +106,7 @@ end
 function G.vendorRecorded(id,price)
     if not db then return end
     G.discoverVendor(id)
-    db.recheck[id]=nil
+    db.recheck[id],db.deferred[id]=nil,nil
     classify(id,price,"client")
     state.changed=true
     state.active[id]=nil
@@ -139,15 +139,23 @@ local function start(force)
     end
     for id in pairs(db.extra) do add(id) end
     for id in pairs(db.recheck) do add(id) end
-    if force then for id in pairs(state.ids) do db.recheck[id]=true end end
-    -- Paused logins still display completed work, without loading any items.
-    if db.paused then
-        for id in pairs(state.ids) do
-            local price,source=G.sell(id)
-            if price~=nil and not db.recheck[id] then classify(id,price,source) end
+    -- Count cached IDs before issuing requests, so progress survives a
+    -- pause or reload even when checked IDs are scattered through the list.
+    local work={}
+    for _,id in ipairs(state.queue) do
+        if force then db.recheck[id]=true end
+        local price,source=G.sell(id)
+        if price~=nil and not db.recheck[id] then
+            classify(id,price,source)
+        elseif db.deferred[id] then
+            classify(id,nil,"failed")
+        else
+            work[#work+1]=id
         end
     end
-    schedule(0.25)
+    state.queue=work
+    state.running=#work>0
+    if state.running then schedule(0.25) end
 end
 
 function G.startVendors()
@@ -156,6 +164,7 @@ function G.startVendors()
     account.vendors=db
     db.extra=db.extra or {}
     db.recheck=db.recheck or {}
+    db.deferred=db.deferred or {}
     start(false)
 end
 
@@ -163,6 +172,9 @@ local function retry(id)
     if state.attempts[id]<3 then
         state.queue[#state.queue+1]=id
     else
+        -- This is not a zero payout. A late response, manual retry or new
+        -- game build can still resolve it. Avoid retry storms on login.
+        db.deferred[id]=true
         classify(id,nil,"failed")
     end
 end
@@ -218,13 +230,11 @@ function G.vendorControl(command)
     if command=="pause" then db.paused=true
     elseif command=="resume" then
         db.paused=false
-        if not state.running and state.failed>0 then start(false) else schedule(0) end
-    elseif command=="reverify" then
+        if state.running or state.changed then schedule(0) end
+    elseif command=="reverify" or command=="retry" then
         db.paused=false
-        start(true)
-    elseif command=="retry" then
-        db.paused=false
-        start(false)
+        db.deferred={}
+        start(command=="reverify")
     elseif command~="" then
         print("WoWGold: /wgvendors [pause, resume, retry, reverify] or /wgvendors ITEM_ID")
         return
@@ -232,6 +242,7 @@ function G.vendorControl(command)
     if G.refresh then G.refresh() end
     print("WoWGold NPC database: "..G.vendorStatus())
     print("Build "..G.build.."   "..state.client.." local   "..state.bundled.." bundled")
+    if state.failed>0 then print("Unresolved IDs are saved. Use /wgvendors retry to check them again.") end
 end
 function G.vendorPaused() return db and db.paused end
 SLASH_WOWGOLDVENDORS1="/wgvendors"
@@ -240,7 +251,7 @@ SlashCmdList.WOWGOLDVENDORS=function(message)
     local id=tonumber(cmd)
     if valid(id) then
         G.discoverVendor(id)
-        db.recheck[id]=true
+        db.recheck[id],db.deferred[id]=true,nil
         start(false)
         print("WoWGold: queued NPC recheck for #"..id..". Inspect with /wgcheck "..id)
     else G.vendorControl(cmd) end
