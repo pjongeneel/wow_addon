@@ -1,0 +1,16 @@
+{
+  "minimum_profit": "2g",
+  "preferred_profit": "3g",
+  "max_batch": 5000,
+  "budget": null,
+  "batch_expenses": "0c",
+  "professions": [],
+  "known_recipe_ids": [],
+  "exclude_recipe_ids": [],
+  "recipe_yields": {"2442": 3},
+  "vendor_buys": true,
+  "vendor_offers": {},
+  "book_requests": 8,
+  "stale_minutes": 120,
+  "verification_hours": 48
+}
