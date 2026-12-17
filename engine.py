@@ -152,9 +152,25 @@ def topological(root, chosen):
     return tuple(reversed(order))
 
 
+def lot_time(units, stack, direct, setup_seconds, craft_ms):
+    """Total time includes one trip, vendor stacks and individual AH buys."""
+    stacks = (units + stack - 1) // stack
+    return 1000 * (setup_seconds + 2 * stacks + (3 * units if direct and stack == 1 else 0)) + craft_ms
+
+
+def score(gain, cost, elapsed, rank):
+    if rank == "fast":
+        return (Fraction(gain, elapsed), gain)
+    if rank == "roi":
+        return (Fraction(gain, max(1, cost)), gain)
+    return (gain, -elapsed)
+
+
 class Model:
     def __init__(self, m, catalog, cfg, checks=None, now=None, *, include_uncertain=False):
         self.stamp = m["t"]
+        self.times = {}
+        self.stacks = cfg.get("stack_sizes", {})
         self.cfg = cfg
         self.names, self.payouts, self.holds = {}, {}, {}
         self.checked, self.conflicts, self.bundled = set(), set(), set()
@@ -197,6 +213,27 @@ class Model:
                 self.payouts[k] = price
             else:
                 raise ValueError("Invalid local price")
+        # Apply after public, bundled, client and manual prices have merged.
+        # Remove payouts only. These IDs can still be bought as ingredients.
+        self.evidence = {}
+        screen = cfg.get("vendor_screen")
+        for k in list(self.payouts):
+            if k == 5530:
+                reason = "Blinding Powder was refused by merchants"
+            elif screen is None:
+                continue
+            else:
+                row = screen.get(k, {})
+                status = row.get("status")
+                if status in ("match", "sold") and row.get("raw") == row.get("tooltip") == self.payouts[k] and k in self.checked:
+                    self.evidence[k] = status
+                    continue
+                reason = {"blocked": "Blocked in WoWGold", "noline": "No tooltip sell price",
+                          "mismatch": "Tooltip and item prices differ", "zero": "Zero sell price"}.get(
+                              status, "No matching tooltip check for this price")
+            self.holds[k] = reason
+            self.checked.discard(k)
+            self.payouts.pop(k)
         if cfg["vendor_buys"]:
             # Only the explicit vendor list qualifies. An item's 'buy' field
             # often exists even where no merchant stocks that item.
@@ -254,6 +291,9 @@ class Model:
                     source = "disputed catalog"
                 r = Recipe(x["id"], x["name"], x["prof"], x["item"], qty,
                            tuple(map(tuple,x["r"])), high, source)
+                timing = cfg.get("cast_times", {}).get(r.id)
+                if timing and timing["item"] == r.output and positive(timing["ms"]):
+                    self.times[r.id] = timing["ms"]
                 self.recipes[r.id] = r
                 self.makers[r.output].append(r)
 
@@ -376,12 +416,17 @@ class Model:
                 if levels:
                     self.set_levels(k, levels)
 
-    def evaluate(self, route, maximum, budget, expenses, minimum, preferred, qty=None):
-        """Enumerate integer batches, including plateaus due to multi-yield crafts."""
+    def evaluate(self, route, maximum, budget, expenses, minimum, preferred, qty=None,
+                 *, hourly=50000, setup_seconds=120, rank="fast", diagnostic=False):
+        """Compare all affordable integer batches before choosing a winning lot."""
         k = route.item
         payout = self.payouts[k]
-        best, first, target = None, None, None
+        best, first, target, best_score = None, None, None, None
         direct = self.supply[k] if not route.steps else None
+        stack = self.stacks.get(k, 1)
+        timed = all(step.id in self.times for step in route.steps)
+        if hourly and not timed and not diagnostic:
+            return None
         if direct and direct.offer:
             direct = Supply(list(zip(direct.prices,[b-a for a,b in zip(direct.ends,direct.ends[1:])])),
                             approx_after=direct.approx_after)
@@ -393,19 +438,30 @@ class Model:
                 offer = direct if direct else self.supply[i]
                 f = offer.quote(n)
                 if f is None:
-                    return self.describe(route, best, first, target, expenses)
+                    break
                 fills[i] = f
                 spend += f.cost
-            if budget is not None and spend>budget:
+            if len(fills) != len(needs) or (budget is not None and spend > budget):
                 break
-            proceeds = payout * runs * route.yield_per
-            gain = proceeds-spend
-            if qty is None and gain>=minimum and first is None:
-                first = runs
-            if qty is None and gain>=preferred and target is None:
-                target = runs
-            if best is None or gain > best[0]:
-                best = (gain, runs, spend, proceeds, needs, work, fills)
+            units = runs * route.yield_per
+            proceeds = payout * units
+            gain = proceeds - spend
+            craft_ms = sum(self.times.get(rid, 0)*count for rid,count in work.items())
+            elapsed = lot_time(units, stack, direct is not None, setup_seconds, craft_ms)
+            qualifies = gain >= minimum and (not hourly or timed and gain*3600000 >= hourly*elapsed)
+            if qualifies:
+                if qty is None and first is None:
+                    first = runs
+                if qty is None and gain>=preferred and target is None:
+                    target = runs
+            if qualifies or diagnostic or not hourly:
+                # A diagnostic query can show a rejected lot but never displace
+                # a qualifying alternative. Scans only publish qualifying lots.
+                key = (qualifies, score(gain, spend, elapsed, rank))
+                if best is None or key > best_score:
+                    best_score = key
+                    best = (gain, runs, spend, proceeds, needs, work, fills,
+                            elapsed if timed else None, craft_ms if timed else None, qualifies)
             if direct and not qty and runs < direct.count and direct.prices[
                     bisect_right(direct.ends,runs)-1] >= payout:
                 break
@@ -414,10 +470,10 @@ class Model:
     def describe(self, route, best, first, target, expenses):
         if best is None:
             return None
-        gain, runs, spend, proceeds, needs, work, fills = best
+        gain, runs, spend, proceeds, needs, work, fills, elapsed, craft_ms, qualifies = best
         k = route.item
         steps = [{"id":s.id, "name":s.name, "crafts":work[s.id], "output":s.qty*work[s.id],
-                  "minimum_per_run":s.qty, "maximum_per_run":s.maximum, "source":s.source}
+                  "cast_ms":self.times.get(s.id), "minimum_per_run":s.qty, "maximum_per_run":s.maximum, "source":s.source}
                  for s in reversed(route.steps)]
         lines = []
         for i,f in sorted(fills.items()):
@@ -428,36 +484,55 @@ class Model:
         return dict(item=k, name=self.names[k], profession=route.steps[0].prof if steps else "Direct",
                     recipe=route.steps[0].id if steps else 0, runs=runs, units=runs*route.yield_per,
                     sell=self.payouts[k], spent=spend, payout=proceeds, profit=gain,
+                    duration_ms=elapsed,craft_ms=craft_ms,qualifies=qualifies,
+                    copper_per_hour=gain*3600000//elapsed if elapsed else None,
                     expenses=expenses, first=first, preferred=target, checked=k in self.checked,
-                    conflict=k in self.conflicts, bundled=k in self.bundled,
+                    conflict=k in self.conflicts, bundled=k in self.bundled, evidence=self.evidence.get(k),
                     approx=any(f.approx for f in fills.values()), steps=steps, inputs=lines)
 
 
 def solve(model, feed, *, maximum, minimum, preferred, budget=None, expenses=0,
-          mode="all", item=None, prof=None, verified=False, requests=0, qty=None):
-    routes = model.candidates(mode,item,prof,verified)
-    ranked = model.shortlist(routes, maximum, item is not None)
+          mode="all", item=None, prof=None, verified=False, requests=0, qty=None,
+          hourly=50000, setup_seconds=120, rank="fast"):
+    if rank not in ("fast","best","roi","afk") or setup_seconds<1 or hourly<0:
+        raise ValueError("Invalid time settings")
+    if rank=="afk" and mode=="direct":
+        raise ValueError("AFK ranking only considers crafts")
+    routes = model.candidates("craft" if rank=="afk" else mode,item,prof,verified)
+    def eligible_routes():
+        for route in routes:
+            if hourly and item is None:
+                if model.optimistic(route, maximum)<minimum:
+                    continue
+                if any(step.id not in model.times for step in route.steps):
+                    model.reasons["missing craft time"]+=1
+                    continue
+            yield route
+    ranked = model.shortlist(eligible_routes(), maximum, item is not None)
+    options = dict(hourly=hourly,setup_seconds=setup_seconds,rank=rank,diagnostic=item is not None)
+    def order(row):
+        return (row["qualifies"], score(row["profit"],row["spent"],row["duration_ms"] or 1,rank),
+                -len(row["steps"]),-row["item"])
     model.enrich(ranked,feed,requests)
     winners = {}
     for _,route,_ in ranked:
-        row = model.evaluate(route,maximum,budget,expenses,minimum,preferred,qty)
+        row = model.evaluate(route,maximum,budget,expenses,minimum,preferred,qty,**options)
         if row is None or (item is None and row["profit"]<=0):
             continue
         key = (row["item"],row["recipe"])
         previous = winners.get(key)
-        if previous is None or (row["profit"],-len(row["steps"])) > (
-                previous["profit"],-len(previous["steps"])):
+        if previous is None or order(row)>order(previous):
             winners[key] = row
         if qty is None:
             best = winners[key]
             for field, label in (("first","minimum_lot"), ("preferred","preferred_lot")):
                 prior = previous.get(label) if previous else None
                 if row[field] and (not prior or row[field]<=prior["runs"]):
-                    lot = model.evaluate(route, maximum, budget, expenses, minimum, preferred, row[field])
+                    lot = model.evaluate(route, maximum, budget, expenses, minimum, preferred, row[field], **options)
                     if prior and row[field]==prior["runs"] and prior["profit"]>=lot["profit"]:
                         lot = prior
                 else:
                     lot = prior
                 best[label] = lot
                 best[field] = lot["runs"] if lot else None
-    return sorted(winners.values(),key=lambda r:(-r["profit"],r["item"]))
+    return sorted(winners.values(),key=order,reverse=True)

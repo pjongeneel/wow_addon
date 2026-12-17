@@ -1,8 +1,11 @@
 {
   "minimum_profit": "2g",
   "preferred_profit": "3g",
-  "max_batch": 5000,
-  "budget": null,
+  "minimum_per_hour": "5g",
+  "setup_seconds": 120,
+  "ranking": "fast",
+  "max_batch": 50000,
+  "budget": "60g",
   "batch_expenses": "0c",
   "professions": [],
   "known_recipe_ids": [],

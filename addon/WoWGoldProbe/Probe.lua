@@ -22,7 +22,7 @@ function G.savedSell(id)
     WoWGoldProbeDB["S:"..id]=nil
 end
 
--- Local observation > matching release build > public estimate (in Scanner).
+-- Raw item metadata, never sufficient on its own to approve a vendor route.
 function G.sell(id)
     local price=G.savedSell(id)
     if price~=nil then return price,"client" end
@@ -31,10 +31,100 @@ function G.sell(id)
     end
 end
 
+-- S records are raw prices. V records are separate, build-scoped tooltip
+-- observations. A sale match (M) records stronger, independent evidence.
+local db, state, scheduled
+local refused = {[5530]=true} -- Blinding Powder: 125c in item data, refused by merchants.
+local reasons = {
+    match="tooltip agrees", sold="sale observed", zero="zero price",
+    refused="merchant refused", noline="no Sell Price line", mismatch="price mismatch",
+    pending="tooltip pending", failed="lookup unavailable", refresh="refresh pending",
+}
+local function loadCheck(id,price)
+    local row=WoWGoldProbeDB["V:"..id]
+    if type(row)~="string" then return end
+    local kind,raw,tip,stamp,version=row:match("^(%a+)|(%d+)|(%d+)|(%d+)|(%d+)$")
+    if version~=build or tonumber(raw)~=price or tonumber(stamp)<=0 or tonumber(stamp)>GetServerTime() then return end
+    tip=tonumber(tip)
+    if tip>=2^53 then return end
+    if (kind=="match" and tip>0 and tip==price) or (kind=="zero" and price==0 and tip==0) or
+       (kind=="noline" and tip==0) or (kind=="mismatch" and tip~=price) then
+        return kind,tip
+    end
+end
+local function saleMatched(id,price)
+    local row=WoWGoldProbeDB["M:"..id]
+    if type(row)~="string" then return false end
+    local p,t,v=row:match("^(%d+)|(%d+)|(%d+)$")
+    return v==build and tonumber(p)==price and tonumber(t)>0 and tonumber(t)<=GetServerTime()
+end
+
+-- The only gate for publishing a positive NPC price. A check is specific
+-- to the raw price as well as the build. Never fall back to the catalog here.
+function G.eligibleSell(id)
+    if refused[id] or WoWGoldProbeDB["X:"..id]==build then return nil,"refused" end
+    if db and db.recheck[id] then return nil,"refresh" end
+    local price=G.sell(id)
+    if price==0 then return nil,"zero" end
+    local kind=loadCheck(id,price)
+    if kind=="match" then return price,saleMatched(id,price) and "sold" or "match" end
+    return nil,kind or (db and db.deferred[id] and "failed" or "pending")
+end
+
+-- Query the structured, unowned item tooltip, without showing a frame.
+-- Missing data and restricted values must never turn into an approval.
+local function inspect(id,price)
+    if price==0 then return "zero",0 end
+    local lineType=Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.SellPrice
+    if not lineType or not C_TooltipInfo or not C_TooltipInfo.GetItemByID then return end
+    local data=C_TooltipInfo.GetItemByID(id)
+    if not readable(data) or type(data)~="table" or not readable(data.lines) or
+       type(data.lines)~="table" or not data.lines[1] then return end
+    if not readable(data.id) or (data.id and data.id~=id) then return end
+    local amount
+    for _,line in ipairs(data.lines) do
+        if not readable(line.type) then return end
+        if line.type==lineType then
+            local value=line.price
+            if not readable(value) or type(value)~="number" or value<0 or value>=2^53 or
+               value~=math.floor(value) or (amount and amount~=value) then return end
+            if not readable(line.maxPrice) or (line.maxPrice and line.maxPrice>0 and line.maxPrice~=value) then return end
+            amount=value
+        end
+    end
+    if not amount then return "noline",0 end
+    return amount==price and "match" or "mismatch",amount
+end
+
+-- Account data is reset on build changes. On older caches, resolve the
+-- stack size lazily only for outputs that could clear the profit minimum.
+local function rememberStack(id,size)
+    if readable(size) and type(size)=="number" and size>=1 and size<2^31 and size==math.floor(size) then
+        WoWGoldProbeDB["K:"..id]=string.format("%d|%s",size,build)
+        return size
+    end
+end
+function G.stackSize(id)
+    local row=WoWGoldProbeDB["K:"..id]
+    if type(row)=="string" then
+        local n,v=row:match("^(%d+)|(%d+)$")
+        if v==build and tonumber(n)>0 and tonumber(n)<2^31 then return tonumber(n) end
+    end
+    local ok,_,_,_,_,_,_,_,size=pcall(C_Item.GetItemInfo,id)
+    if ok then return rememberStack(id,size) end
+end
 local function record(id)
-    local ok, name, _, _, _, _, _, _, _, _, _, payout = pcall(C_Item.GetItemInfo,id)
+    local ok, name, _, _, _, _, _, _, size, _, _, payout = pcall(C_Item.GetItemInfo,id)
     if not ok or not readable(name) or not readable(payout) or not name or type(payout) ~= "number" or payout < 0 or payout >= 2^53 or payout ~= math.floor(payout) then return false end
-    WoWGoldProbeDB["S:" .. id] = string.format("%.0f|%d|%s",payout,GetServerTime(),build)
+    rememberStack(id,size)
+    local stamp=GetServerTime()
+    WoWGoldProbeDB["S:" .. id] = string.format("%.0f|%d|%s",payout,stamp,build)
+    local success,kind,tip=pcall(inspect,id,payout)
+    if not success or not kind then
+        WoWGoldProbeDB["V:"..id]=nil
+        return false
+    end
+    WoWGoldProbeDB["V:"..id]=string.format("%s|%.0f|%.0f|%d|%s",kind,payout,tip,stamp,build)
     count = count + 1
     G.vendorRecorded(id,payout)
     pending[id],requested[id] = nil,nil
@@ -45,7 +135,11 @@ G.record = record
 -- Register before requesting. An already cached item can complete synchronously.
 -- Share work with desktop watchlists. Only successful, readable responses persist.
 function G.requestSell(id,force)
-    if pending[id] or (not force and G.sell(id)~=nil) then return end
+    if pending[id] then return end
+    if not force then
+        local price=G.sell(id)
+        if price==0 or loadCheck(id,price) or db and db.deferred[id] then return end
+    end
     if record(id) or not C_Item.RequestLoadItemDataByID then return end
     local request = {}
     pending[id],requested[id] = request,true
@@ -62,7 +156,6 @@ function G.waitingForSell(id) return pending[id] ~= nil end
 
 -- Account-wide, build-specific NPC payouts. This worker never queries the AH.
 G.verifiedVendor=G.verifiedVendor or {}
-local db, state, scheduled
 local function valid(id)
     return type(id)=="number" and id>0 and id<2147483648 and id==math.floor(id)
 end
@@ -99,6 +192,11 @@ local function classify(id,price,source)
     local ref=G.vendor[id]
     state.conflict[id]=price~=nil and ref~=nil and price~=ref
     if state.conflict[id] then state.conflicts=state.conflicts+1 end
+    local previousResult=state.result[id]
+    if previousResult then state.totals[previousResult]=state.totals[previousResult]-1 end
+    local _,result=G.eligibleSell(id)
+    state.result[id]=result
+    state.totals[result]=(state.totals[result] or 0)+1
     state.classes[id]=source
     state[source]=state[source]+1
 end
@@ -114,9 +212,12 @@ function G.vendorRecorded(id,price)
 end
 
 local function start(force)
-    state={ids={},queue={},cursor=1,active={},attempts={},classes={},conflict={},
+    state={ids={},queue={},cursor=1,active={},attempts={},classes={},conflict={},result={},totals={},
         total=0,client=0,bundled=0,conflicts=0,failed=0,running=true}
     G.vendorState=state
+    -- Calibration examples and explicit refreshes go first.
+    for id in pairs(db.recheck) do add(id) end
+    for _,id in ipairs({5530,2589,4358}) do if G.vendor[id]~=nil then add(id) end end
     for id in pairs(G.vendor) do add(id) end
     for id,price in pairs(G.verifiedVendor) do
         add(id)
@@ -138,14 +239,14 @@ local function start(force)
         end
     end
     for id in pairs(db.extra) do add(id) end
-    for id in pairs(db.recheck) do add(id) end
     -- Count cached IDs before issuing requests, so progress survives a
     -- pause or reload even when checked IDs are scattered through the list.
     local work={}
     for _,id in ipairs(state.queue) do
         if force then db.recheck[id]=true end
+        if db.recheck[id] then WoWGoldProbeDB["V:"..id]=nil end
         local price,source=G.sell(id)
-        if price~=nil and not db.recheck[id] then
+        if (price==0 or loadCheck(id,price)) and not db.recheck[id] then
             classify(id,price,source)
         elseif db.deferred[id] then
             classify(id,nil,"failed")
@@ -165,6 +266,7 @@ function G.startVendors()
     db.extra=db.extra or {}
     db.recheck=db.recheck or {}
     db.deferred=db.deferred or {}
+    account.screenVersion=1
     start(false)
 end
 
@@ -174,8 +276,9 @@ local function retry(id)
     else
         -- This is not a zero payout. A late response, manual retry or new
         -- game build can still resolve it. Avoid retry storms on login.
-        db.deferred[id]=true
+        db.deferred[id],db.recheck[id]=true,nil
         classify(id,nil,"failed")
+        state.changed=true
     end
 end
 
@@ -191,13 +294,15 @@ function G.vendorTick()
         else state.active[id]=nil retry(id) end
     end
     local sent,visited=0,0
+    local deadline=debugprofilestop and debugprofilestop()+3
     while state.cursor<=#state.queue and visited<200 and sent<8 and outstanding<32 do
+        if visited>0 and deadline and debugprofilestop()>=deadline then break end
         local id=state.queue[state.cursor]
         state.cursor=state.cursor+1
         visited=visited+1
         local price,source=G.sell(id)
-        if price~=nil and not db.recheck[id] then
-            classify(id,price,source)
+        if (price==0 or loadCheck(id,price)) and not db.recheck[id] then
+            if not state.classes[id] then classify(id,price,source) end
         else
             state.attempts[id]=(state.attempts[id] or 0)+1
             state.active[id]=true
@@ -221,9 +326,11 @@ end
 function G.vendorStatus()
     if not state then return "NPC database loading" end
     local done=state.client+state.bundled
-    local mode=db.paused and "Paused" or state.running and "Checking" or state.failed>0 and "Incomplete" or "Ready"
-    return string.format("%s  %d/%d  (%d%%)   %d left   %d conflicts   %d failed",mode,done,state.total,
-        math.floor(100*done/math.max(1,state.total)),state.total-done-state.failed,state.conflicts,state.failed)
+    local mode=db.paused and "Paused" or state.running and "Checking" or "Done"
+    local t=state.totals
+    local eligible=(t.match or 0)+(t.sold or 0)
+    return string.format("%s  %d/%d   %d usable   %d excluded   %d unresolved",mode,done+state.failed,state.total,
+        eligible,done-eligible,state.failed)
 end
 function G.vendorControl(command)
     if not db then return end
@@ -234,22 +341,39 @@ function G.vendorControl(command)
     elseif command=="reverify" or command=="retry" then
         db.paused=false
         db.deferred={}
+        if command=="retry" then
+            for id,reason in pairs(state.result) do
+                if reason=="noline" or reason=="mismatch" then db.recheck[id]=true end
+            end
+        end
         start(command=="reverify")
     elseif command~="" then
-        print("WoWGold: /wgvendors [pause, resume, retry, reverify] or /wgvendors ITEM_ID")
+        print("WoWGold: /wgvendors [pause, resume, retry, reverify] or /wgvendors [block, unblock] ITEM_ID")
         return
     end
     if G.refresh then G.refresh() end
     print("WoWGold NPC database: "..G.vendorStatus())
-    print("Build "..G.build.."   "..state.client.." local   "..state.bundled.." bundled")
+    local t=state.totals
+    print("Build "..G.build.."   "..(t.match or 0).." tooltip   "..(t.sold or 0).." sale observed   "..(t.zero or 0).." zero")
+    print((t.refused or 0).." refused   "..(t.noline or 0).." no price line   "..(t.mismatch or 0).." mismatches   "..state.failed.." unresolved")
     if state.failed>0 then print("Unresolved IDs are saved. Use /wgvendors retry to check them again.") end
 end
 function G.vendorPaused() return db and db.paused end
 SLASH_WOWGOLDVENDORS1="/wgvendors"
 SlashCmdList.WOWGOLDVENDORS=function(message)
     local cmd=(message or ""):lower():match("^%s*(.-)%s*$")
-    local id=tonumber(cmd)
-    if valid(id) then
+    local action,key=cmd:match("^(%a+)%s+(%d+)$")
+    local id=tonumber(key or cmd)
+    if valid(id) and (action=="block" or action=="unblock") then
+        if refused[id] and action=="unblock" then print("WoWGold: known merchant refusal. Still blocked.") return end
+        WoWGoldProbeDB["X:"..id]=action=="block" and build or nil
+        local p=G.sell(id)
+        if state.classes[id] then classify(id,p,state.classes[id]) end
+        print("WoWGold: #"..id.." "..(action=="block" and "blocked" or "manual block removed"))
+        if G.books and not G.busy then G.recalculate() end
+        return
+    end
+    if not action and valid(id) then
         G.discoverVendor(id)
         db.recheck[id],db.deferred[id]=true,nil
         start(false)
@@ -291,7 +415,7 @@ local function begin()
         local id = G.items[cursor]
         if not id then
             C_Timer.After(2, function()
-                print("WoWGold ready. Use /wgscan at the Alliance AH, or /wg for the panel.")
+                print("WoWGold 0.5.4 ready. Use /wgscan at the Alliance AH, or /wg for the panel.")
             end)
             return
         end
@@ -377,6 +501,10 @@ local function finishMerchant()
     for id, qty in pairs(startItems) do
         local lost = qty - (after[id] or 0)
         if lost > 0 then
+            -- Only a single distinct output can earn a persistent sale label.
+            if lost*startPrices[id]==delta then
+                WoWGoldProbeDB["M:"..id]=string.format("%.0f|%d|%s",startPrices[id],GetServerTime(),build)
+            end
             log("sale_match",id,lost,lost*startPrices[id])
             record(id)
         end
@@ -454,11 +582,15 @@ SlashCmdList.WOWGOLDPROBE = function(message)
         local source=origin or G.hold[id] and "held" or ref~=nil and "estimate" or "missing"
         if checked~=nil and ref~=nil and ref~=checked then source=source.." / conflict" end
         local function value(p) return p and G.coins(p) or "unknown" end
-        print("WoWGold #"..id.."   "..source.."   Checked "..value(checked).."   Catalog "..value(ref))
+        local eligible,result=G.eligibleSell(id)
+        local kind,tip=loadCheck(id,checked)
+        local tooltip=kind=="noline" and "no sell line" or checked==0 and "not required" or value(tip)
+        print("WoWGold #"..id.."   "..(eligible and "Eligible" or "HELD").." / "..reasons[result])
+        print("Item data "..value(checked).." ("..source..")   Tooltip "..tooltip.."   Catalog "..value(ref))
         return
     end
     print("WoWGold: "..count.." NPC checks this session. "..(G.status or ""))
     if G.coverage then print(G.coverageText) end
     print("NPC database: "..G.vendorStatus())
-    print("Inspect a payout with /wgcheck ITEM_ID. Retry missing and qualifying estimates with /wgverify.")
+    print("Inspect prices with /wgcheck ITEM_ID. Retry held tooltips with /wgverify.")
 end

@@ -31,6 +31,7 @@ local function object()
     for name in ("SetSize SetPoint SetFrameStrata SetClampedToScreen EnableMouse SetMovable RegisterForDrag SetBackdrop SetBackdropColor SetBackdropBorderColor SetWidth SetHeight SetJustifyH SetJustifyV SetSpacing SetAutoFocus SetNumeric SetMaxLetters SetColorTexture SetAllPoints SetHighlightTexture"):gmatch("%S+") do
         o[name]=function() end
     end
+    function o:SetEnabled(value) self.enabled=value end
     function o:Show() self.visible=true end
     function o:Hide() self.visible=false end
     function o:IsShown() return self.visible end
@@ -59,6 +60,13 @@ local payouts={[8212]=11585,[6450]=200}
 C_Item={GetItemNameByID=function(id) return "Item "..id end, GetItemInfo=function(id)
     return "Item "..id,nil,nil,nil,nil,nil,nil,nil,nil,nil,payouts[id] or 0
 end, RequestLoadItemDataByID=function() end}
+Enum={TooltipDataLineType={SellPrice=11}}
+local fakeTips={}
+C_TooltipInfo={GetItemByID=function(id)
+    if fakeTips[id] then return fakeTips[id] end
+    local value=select(11,C_Item.GetItemInfo(id))
+    return {id=id,lines={{type=22},{type=11,price=value}}}
+end}
 local rows={{6450,162,198},{6450,36,199},{6450,3594,200},
     {4304,800,450},{8150,100,680},{8153,100,525},{8169,100,504},
     {6450,4000,5,"Example"},{6450,100,0},{1879,1,99999}}
@@ -75,6 +83,7 @@ C_AuctionHouse={
     GetCommoditySearchResultInfo=function(id) return {itemID=id,quantity=1000,unitPrice=500} end
 }
 local root="addon/WoWGoldProbe/"
+local tinyFixtures=false
 local function login(reload)
     G, frames, queue, UISpecialFrames, SlashCmdList = {}, {}, {}, {}, {}
     for line in io.lines(root.."WoWGoldProbe.toc") do
@@ -82,6 +91,10 @@ local function login(reload)
         if file then assert(loadfile(root..file))("WoWGoldProbe",G) end
     end
     assert(#G.routes>1000)
+    -- Preserve penny-sized distributions for historical regression cases.
+    -- Production floors are tested separately, without any fixture overrides.
+    if tinyFixtures then G.limits.net,G.limits.hourly=1,0 G.config.hourly=0 end
+    G.recipeTimes[5666],G.recipeTimes[5698]=3000,4000
     -- Isolate foreground scan checks from automatic catalog initialization.
     WoWGoldProbeDB=WoWGoldProbeDB or {}
     WoWGoldProbeDB.vendors={paused=true}
@@ -105,6 +118,7 @@ local function reload()
     login(true)
 end
 login(false)
+assert(G.config.hourly==50000 and G.config.minimum==20000 and G.config.limit==50000)
 SlashCmdList.WOWGOLDSCAN()
 assert(calls==0)
 event("AUCTION_HOUSE_SHOW")
@@ -156,7 +170,7 @@ assert(G.record(8212)) -- a new client observation supersedes cached data
 G.recalculate()
 drain()
 assert(#G.results==0 and G.scanTime==stamp and calls==1,"recalculate ignored changed vendor value")
-assert(G.coverage.conflicts>0 and G.sources[8212]=="conflict")
+assert(G.coverage.conflicts>0 and G.sources[8212]=="match")
 payouts[8212]=11585
 assert(G.record(8212))
 G.recalculate()
@@ -172,11 +186,14 @@ event("TRADE_SKILL_ITEM_CRAFTED_RESULT",{itemID=8212,quantity=1})
 assert(WoWGoldProbeDB.serial==2)
 G.config.scope="Direct"
 G.config.minimum=1
-G.recalculate()
+G.config.hourly=0
+-- With the automatic worker paused, explicitly screen newly profitable outputs.
+G.recalculate("retry")
 drain()
 assert(G.results[1].best.n==198 and G.results[1].best.net==360)
 G.config.scope="Learned"
 G.config.minimum=20000
+G.config.hourly=50000
 WoWGoldCharacter.known={[8212]=1}
 G.recalculate()
 drain()
@@ -237,6 +254,7 @@ assert(not G.books and calls==4,"cross-character data leak")
 local x,ah,npc=G.quote(G.curve({[45]=3,[200]=8}),{100,2},6)
 assert(x==290 and ah==2 and npc==4)
 
+tinyFixtures=true
 -- 0.3 snapshot with no new metadata, confirmed zero, held and stale prices.
 local function fixture(tiers)
     local count=0
@@ -262,16 +280,16 @@ C_Item.RequestLoadItemDataByID=function(id)
 end
 login(false)
 assert(G.restored and calls==4 and not next(requests))
-assert(G.coverage.total==6 and G.coverage.zero==1 and G.coverage.missing==3)
-assert(G.coverage.held==1 and G.coverage.conflicts==1 and G.sources[273125]=="held")
-assert(#G.results==1 and G.results[1].item==2589 and G.results[1].best.payoutSource=="catalog")
+assert(G.coverage.total==6 and G.coverage.zero==1 and G.coverage.pending==5)
+assert(G.coverage.usable==0 and G.coverage.conflicts==1 and G.sources[273125]=="pending")
+assert(#G.results==0,"catalog-only results must not be published")
 SlashCmdList.WOWGOLDVERIFY()
 drain()
 assert(not G.busy and calls==4 and #G.results==2,G.status)
 assert(requests[2589]==1 and not requests[6450] and requests[273125]==1)
 assert(G.savedSell(991001)==7 and G.savedSell(6450)==0 and G.savedSell(2589)==13)
-assert(G.coverage.missing==2 and G.coverage.client==3 and not G.waitingForSell(991003))
-assert(G.results[1].best.verifiedInputs and G.results[2].best.net==15)
+assert(G.coverage.pending==3 and G.coverage.client==2 and not G.waitingForSell(991003))
+assert(not G.results[1].best.verifiedInputs and G.results[2].best.net==15)
 now=now+30
 reload()
 G.recalculate()
@@ -306,10 +324,13 @@ assert(G.config.minimum==500 and G.config.goal==500 and not G.config.budget)
 
 -- Exact 118-run shopping bill from the first session, including price
 -- changes, partial results, owner quantities, mismatched quotes and expiry.
-local basket={item=4378,units=354,sell=350,spent=103893,verifiedInputs=true,
+local basket={item=4378,units=354,sell=350,spent=103893,ms=1600000,verifiedInputs=true,
     inputs={{2592,118,0,13400},{2838,236,0,90493}},steps={}}
 WoWGoldProbeDB["S:4378"]="350|"..now.."|71000"
+WoWGoldProbeDB["V:4378"]="match|350|350|"..now.."|71000"
+WoWGoldProbeDB["M:4378"]="350|"..now.."|71000"
 G.config.minimum=20000
+G.config.hourly=50000
 G.select(basket)
 local levels={[2592]={{115,93},{114,30,5}},[2838]={{346,8},{388,228}}}
 local full=true
@@ -323,7 +344,8 @@ event("COMMODITY_SEARCH_RESULTS_UPDATED",2592)
 assert(G.comparison(basket).matched==1 and not G.comparison(basket).net)
 event("COMMODITY_SEARCH_RESULTS_ADDED",2838)
 local bill=G.comparison(basket)
-assert(bill.spent==104777 and bill.net==19123 and bill.below and bill.verified)
+assert(bill.spent==104777 and bill.net==19123 and bill.below and bill.verified and bill.slow)
+assert(G.compareText(basket):find("LOW RATE"))
 AuctionHouseFrame={BuyDialog={IsShown=function() return true end,itemID=2838,quantity=235}}
 event("COMMODITY_PRICE_UPDATED",388,102000)
 assert(G.comparison(basket).spent==104777)
@@ -349,6 +371,7 @@ AuctionHouseFrame=nil
 fixture({[4304]="450:800,",[8150]="680:100,",[8153]="525:100,",[8169]="504:100,"})
 WoWGoldCharacter.settings={minimum=10,goal=20,scope="Learned"}
 WoWGoldProbeDB["S:8212"]="11585|"..now.."|71000"
+WoWGoldProbeDB["V:8212"]="match|11585|11585|"..now.."|71000"
 login(false)
 assert(#G.results==0 and G.emptyReason:find("profession"))
 local schematics={
@@ -368,7 +391,7 @@ drain()
 G.recalculate()
 drain()
 local lot=G.results[1].first
-assert(lot.units==2 and lot.maxUnits==4 and lot.variable and lot.verifiedInputs)
+assert(lot.units==2 and lot.maxUnits==4 and lot.variable and not lot.verifiedInputs and lot.payoutSource=="match")
 assert(lot.steps[1][2]==1 and lot.steps[1][4]==3 and lot.steps[1][5]==5)
 assert(lot.net==2*11585-16*450-2*525-680-504)
 assert(WoWGoldProbeDB["Y:5698"]=="8212|2|4|71000")
@@ -379,7 +402,7 @@ assert(G.recipes[2442][2]==4 and G.recipes[2427][2]==0)
 -- Confirmed zero beats a positive catalog value, even after a reload.
 WoWGoldProbeDB["S:8212"]="0|"..now.."|71000"
 reload()
-assert(G.sources[8212]=="conflict")
+assert(G.sources[8212]=="zero")
 for _,group in ipairs(G.results) do assert(group.item~=8212) end
 -- A timed-out price can arrive later, without an automatic AH rescan.
 G.requestSell(991003)
@@ -391,6 +414,7 @@ assert(G.savedSell(991003)==27 and calls==4)
 
 -- Compare only eligible single-item buyouts. Ignore bids and account auctions.
 WoWGoldProbeDB["S:6450"]="200|"..now.."|71000"
+WoWGoldProbeDB["V:6450"]="match|200|200|"..now.."|71000"
 local individual={item=6450,units=2,sell=200,spent=10,inputs={{6450,2,0,10}}}
 local key={itemID=6450,itemSuffix=0}
 C_AuctionHouse.HasFullItemSearchResults=function() return true end
@@ -423,4 +447,160 @@ assert(WoWGoldCharacter.offers[2321])
 WoWGoldCharacter={}
 login(false)
 assert(not WoWGoldCharacter.offers[2321] and WoWGoldProbeDB["B:2321"])
+-- Reproduce a profitable false positive from a matching old bundle and raw API.
+-- Only an independent positive sell line may enter the published list.
+fixture({[5530]="118:1360,",[2589]="1:25,",[991010]="1:100,",[991011]="1:50,",[991012]="1:20,"})
+WoWGoldProbeDB={build="71000",["S:5530"]="125|"..now.."|71000",["S:2589"]="13|"..now.."|71000"}
+login(false)
+assert(#G.results==0 and G.sources[5530]=="refused")
+ready[5530],ready[2589],ready[991010],ready[991011],ready[991012]=125,13,50,90,80
+fakeTips[5530]={lines={{type=22}}}
+fakeTips[991010]={lines={{type=22}}}
+fakeTips[991011]={lines={{type=22},{type=11,price=89}}}
+fakeTips[991012]={lines={{type=22},{type=11,price=80}}}
+function issecretvalue(n) return n==80 end
+assert(G.record(5530) and not G.eligibleSell(5530))
+assert(G.record(991010) and G.record(991011) and not G.record(991012))
+assert(G.record(2589))
+G.recalculate()
+drain()
+assert(#G.results==1 and G.results[1].item==2589 and not G.results[1].first.verifiedInputs)
+assert(G.sources[991010]=="noline" and G.sources[991011]=="mismatch" and G.sources[991012]=="pending")
+assert(G.coverage.refused==1 and G.coverage.held==3 and G.coverage.usable==1)
+local tip=C_TooltipInfo.GetItemByID
+C_TooltipInfo.GetItemByID=function() error("no tooltip lookups on warm login") end
+reload()
+assert(#G.results==1 and G.eligibleSell(2589)==13 and not G.eligibleSell(991010))
+C_TooltipInfo.GetItemByID=tip
+issecretvalue=nil
+-- A manual rejection immediately suppresses the live bill as well as future rankings.
+local oldLot=G.results[1].best
+SlashCmdList.WOWGOLDVENDORS("block 2589")
+drain()
+assert(#G.results==0 and G.comparison(oldLot)==nil)
+G.select(oldLot)
+assert(G.comparison(oldLot).changed)
+reload()
+assert(#G.results==0)
+SlashCmdList.WOWGOLDVENDORS("unblock 2589")
+drain()
+assert(#G.results==1)
+-- A matching tooltip cannot override an actual known rejection.
+fakeTips[5530]=nil
+assert(G.record(5530) and not G.eligibleSell(5530))
+SlashCmdList.WOWGOLDVENDORS("unblock 5530")
+assert(not G.eligibleSell(5530))
+-- A single exact cash/inventory delta records stronger evidence than a tooltip.
+local inBag=2
+C_Container.GetContainerNumSlots=function(bag) return bag==0 and 1 or 0 end
+C_Container.GetContainerItemInfo=function() if inBag>0 then return {itemID=2589,stackCount=inBag} end end
+event("MERCHANT_SHOW")
+event("MERCHANT_CLOSED")
+assert(not WoWGoldProbeDB["M:2589"])
+event("MERCHANT_SHOW")
+inBag,cash=1,cash+13
+event("MERCHANT_CLOSED")
+assert(select(2,G.eligibleSell(2589))=="sold")
+reload()
+assert(G.results[1].best.verifiedInputs)
+WoWGoldProbeDB["V:2589"]="match|13|13|"..now.."|70999"
+assert(not G.eligibleSell(2589))
+WoWGoldProbeDB["V:2589"]="match|13|13|"..(now+1).."|71000"
+assert(not G.eligibleSell(2589))
+WoWGoldProbeDB["V:2589"]="match|13|13|"..now.."|71000"
+WoWGoldProbeDB["S:2589"]="14|"..now.."|71000"
+assert(not G.eligibleSell(2589))
+-- Block a profitable crafted output even if all of its inputs are usable.
+fixture({[4304]="450:800,",[8150]="680:100,",[8153]="525:100,",[8169]="504:100,"})
+WoWGoldCharacter.settings={minimum=10,goal=20,scope="Leatherworking"}
+WoWGoldProbeDB["S:8212"]="11585|"..now.."|71000"
+WoWGoldProbeDB["V:8212"]="noline|11585|0|"..now.."|71000"
+login(false)
+assert(#G.results==0 and G.sources[8212]=="noline")
+WoWGoldProbeDB["V:8212"]="match|11585|11585|"..now.."|71000"
+G.recalculate()
+drain()
+assert(#G.results==1 and G.results[1].item==8212)
+assert(calls==4,"vendor checks must not initiate an auction request")
+-- Exercise the normal UI defaults after an upgrade from old low thresholds.
+tinyFixtures=false
+fixture({[2589]="10:12000,"})
+WoWGoldCharacter.settings={minimum=5,goal=100,limit=5000,hourly=1,scope="Direct"}
+WoWGoldProbeDB["S:2589"]="13|"..now.."|71000"
+WoWGoldProbeDB["V:2589"]="match|13|13|"..now.."|71000"
+WoWGoldProbeDB["K:2589"]="20|71000"
+cash=600000
+login(false)
+assert(G.config.minimum==20000 and G.config.hourly==50000 and G.config.limit==50000)
+assert(G.results[1].pick.n==12000 and G.results[1].pick.net==36000)
+SlashCmdList.WOWGOLD()
+local boxes,buttons={},{}
+for _,f in ipairs(frames) do
+    if f.kind=="EditBox" then boxes[#boxes+1]=f end
+    if f.kind=="Button" and f.value~="" then buttons[f.value]=f.scripts.OnClick end
+end
+assert(boxes[4]:GetText()=="5g" and boxes[5]:GetText()=="120")
+boxes[4]:SetText("4g99s99c")
+buttons.Recalculate()
+assert(G.config.hourly==50000 and G.status:find("Enter amounts"))
+boxes[4]:SetText("5g")
+boxes[1]:SetText("1g99s99c")
+buttons.Recalculate()
+assert(G.config.minimum==20000 and G.status:find("Enter amounts"))
+boxes[1]:SetText("2g")
+boxes[5]:SetText("600")
+buttons.Recalculate()
+drain()
+local ranked=G.results[1].pick
+assert(ranked.ms==1800000 and ranked.rate==72000 and G.meetsFloors(ranked))
+levels[2589]={{11,12000}}
+event("COMMODITY_SEARCH_RESULTS_UPDATED",2589)
+local updated=G.comparison(ranked)
+assert(updated.net==24000 and updated.rate==48000 and updated.slow and not updated.below)
+assert(G.compareText(ranked):find("LOW RATE"))
+local captured
+local output=print
+print=function(s) captured=s end
+SlashCmdList.WOWGOLDNEXT()
+print=output
+assert(captured:find("no longer qualifies"))
+buttons["Rank: Gold/hour"]()
+drain()
+assert(G.config.rank=="best" and G.lotMode=="best")
+boxes[5]:SetText("3600")
+buttons.Recalculate()
+drain()
+assert(#G.results==0 and G.emptyReason:find("hourly"))
+assert(calls==4,"rate or handling changes requested a fresh scan")
+-- A labeled what-if run cannot leak into the character's shopping list.
+cash=1200
+G.config.setup=120
+G.config.budget=900
+G.recalculate()
+drain()
+assert(#G.results==0)
+SlashCmdList.WOWGOLDPREVIEW("60g")
+drain()
+assert(G.previewBudget==600000 and #G.results==1 and G.meetsFloors(G.results[1].pick))
+assert(G.status:find("1 match ") and not G.status:find("1 matches"))
+for _,f in ipairs(frames) do
+    if f.value=="Next material" or f.value=="Print full plan" or f.value=="Scan AH" then
+        assert(f.enabled==false,"preview did not disable shopping/scan control")
+    end
+end
+assert(cash==1200 and G.config.budget==900 and calls==4)
+local lines={}
+print=function(s) lines[#lines+1]=s end
+SlashCmdList.WOWGOLDPLAN("1")
+SlashCmdList.WOWGOLDNEXT()
+G.printPlan(G.results[1].pick)
+print=output
+assert(#lines==3 and lines[1]:find("preview only") and lines[2]:find("preview only") and lines[3]:find("preview only"))
+SlashCmdList.WOWGOLDPREVIEW("off")
+drain()
+assert(not G.previewBudget and #G.results==0 and G.config.budget==900)
+SlashCmdList.WOWGOLDPREVIEW("60g")
+drain()
+reload()
+assert(not G.previewBudget and #G.results==0 and G.config.budget==900 and calls==4)
 print("In-game smoke checks passed")

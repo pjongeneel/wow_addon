@@ -4,7 +4,8 @@ local AH = C_AuctionHouse
 local frame = CreateFrame("Frame")
 local opened, waiting, reading, generation = false, false, false, 0
 local clock = debugprofilestop or function() return GetTime()*1000 end
-local config = {minimum=20000,goal=30000,limit=5000,scope="All"}
+local config = {minimum=G.limits.net,goal=30000,limit=G.limits.volume,scope="All",
+    hourly=G.limits.hourly,setup=G.limits.setup,rank="fast"}
 G.config, G.results, G.status = config, {}, "Open a US Normal Alliance capital auction house."
 local function status(msg)
     G.status=msg
@@ -119,199 +120,137 @@ local function merchantOffers()
     return offers
 end
 
--- Catalog IDs and client spell IDs differ. Match the output and, when
--- available, the required reagents. Never copy a range to another recipe.
-local byOutput={}
-for rid,r in pairs(G.recipes) do
-    local ids=byOutput[r[1]] or {}
-    ids[#ids+1]=rid
-    byOutput[r[1]]=ids
-end
 local function positive(n)
     return type(n)=="number" and n>0 and n<2^31 and n==math.floor(n)
 end
-local function matches(parts,slots)
-    if not slots or #slots==0 then return true end
-    local required={}
-    for _,slot in ipairs(slots) do
-        if slot.required~=false then
-            local options=slot.reagents
-            if not options or #options~=1 or not positive(options[1].itemID) or
-                not positive(slot.quantityRequired) then return false end
-            if slot.variableQuantities and #slot.variableQuantities>0 then return false end
-            local id=options[1].itemID
-            required[id]=(required[id] or 0)+slot.quantityRequired
-        end
-    end
-    for i=1,#parts,2 do
-        local id=parts[i]
-        if required[id]~=parts[i+1] then return false end
-        required[id]=nil
-    end
-    return not next(required)
-end
 
-local function learn(id,low,high,slots)
-    if not positive(id) or not byOutput[id] then return end
-    local rid
-    for _,candidate in ipairs(byOutput[id]) do
-        if matches(G.recipes[candidate][4],slots) then
-            if rid then return end
-            rid=candidate
-        end
-    end
-    if not rid then return end
-    local char=WoWGoldCharacter
-    char.known[id]=char.known[id] or true
-    char.learned[rid]=id
-    if positive(low) and high==nil and #byOutput[id]==1 then char.known[id]=low end
-    if not positive(low) or not positive(high) or high<low then return end
-    char.ranges[rid]={item=id,min=low,max=high}
-    -- Numeric only, for the optional desktop scanner.
-    WoWGoldProbeDB["Y:"..rid]=string.format("%d|%d|%d|%s",id,low,high,G.build)
-end
-local function readTradeSkill()
-    local api=C_TradeSkillUI
-    if not WoWGoldCharacter then return end
-    if api and ((api.IsTradeSkillLinked and api.IsTradeSkillLinked()) or
-        (api.IsTradeSkillGuild and api.IsTradeSkillGuild()) or
-        (api.IsTradeSkillGuildMember and api.IsTradeSkillGuildMember()) or
-        (api.IsNPCCrafting and api.IsNPCCrafting())) then return end
-    local list=api and (api.GetAllRecipeIDs or api.GetFilteredRecipeIDs)
-    if list and api.GetRecipeInfo then
-        for _,spell in ipairs(list() or {}) do
-            local info=api.GetRecipeInfo(spell)
-            if info and info.learned then
-                local ok,s=pcall(api.GetRecipeSchematic,spell,false)
-                if not ok then s=nil end
-                local id=s and s.outputItemID
-                if not id and api.GetRecipeItemLink then
-                    local link=api.GetRecipeItemLink(spell)
-                    id=link and tonumber(link:match("item:(%d+)"))
-                end
-                learn(id,s and s.quantityMin,s and s.quantityMax,s and s.reagentSlotSchematics)
-            end
-        end
-    elseif GetNumTradeSkills and GetTradeSkillItemLink and GetTradeSkillNumMade and
-            not (IsTradeSkillLinked and IsTradeSkillLinked()) then
-        for index=1,GetNumTradeSkills() do
-            local link=GetTradeSkillItemLink(index)
-            if link then
-                local low,high=GetTradeSkillNumMade(index)
-                learn(tonumber(link:match("item:(%d+)")),low,high)
-            end
-        end
-    end
-end
-local scheduled=false
-local function updateTradeSkill()
-    if scheduled then return end
-    scheduled=true
-    C_Timer.After(0.4,function()
-        scheduled=false
-        if not pcall(readTradeSkill) then print("WoWGold: profession data unavailable. Reopen the profession to retry.") end
-    end)
-end
-
--- No item requests during a restore or ordinary recalculation.
-local function payouts(wanted,tick)
+-- A provisional run only prioritizes lookups. Neither its prices nor its
+-- plans are ever published. The final solver sees eligible outputs only.
+local function payouts(wanted,tick,preview)
     local quotes,sources={},{}
-    local c={total=0,client=0,bundled=0,catalog=0,conflicts=0,held=0,missing=0,zero=0}
+    local c={total=0,client=0,bundled=0,conflicts=0,held=0,zero=0,
+        usable=0,pending=0,refused=0,noline=0,mismatch=0,sold=0,failed=0}
     for id in pairs(wanted) do
         c.total=c.total+1
-        local ref,price,origin=G.vendor[id],G.sell(id)
-        if price~=nil then
+        local raw,origin=G.sell(id)
+        local price,result=G.eligibleSell(id)
+        local ref=G.vendor[id]
+        if raw~=nil and ref~=nil and ref~=raw then c.conflicts=c.conflicts+1 end
+        if price then
+            c.usable=c.usable+1
             c[origin]=c[origin]+1
-            if ref~=nil and ref~=price then
-                c.conflicts=c.conflicts+1
-                sources[id]="conflict"
-            else sources[id]=origin end
-        elseif G.hold[id] then
-            c.held=c.held+1
-            sources[id]="held"
-        elseif ref~=nil then
-            price=ref
-            c.catalog=c.catalog+1
-            sources[id]="catalog"
+            if result=="sold" then c.sold=c.sold+1 end
+            sources[id]=result
+            quotes[id]=price
         else
-            c.missing=c.missing+1
-            sources[id]="missing"
+            if result=="refresh" then result="pending" end
+            sources[id]=result
+            c[result]=c[result]+1
+            if result=="pending" then
+                if preview then quotes[id]=raw or ref end
+            elseif result~="zero" then
+                c.held=c.held+1
+            end
         end
-        if price==0 then c.zero=c.zero+1
-        elseif price then quotes[id]=price end
         tick()
     end
-    G.coverageText=string.format("NPC %d/%d   %d local   %d bundled   %d catalog   %d zero   %d conflicts   %d held   %d missing",
-        c.client+c.bundled+c.catalog,c.total,c.client,c.bundled,c.catalog,c.zero,c.conflicts,c.held,c.missing)
-    G.coverage,G.sources=c,sources
-    return quotes,sources
+    if not preview then
+        G.coverageText=string.format("NPC %d/%d eligible   %d sale observed   %d zero   %d held   %d pending   %d catalog differences",
+            c.usable,c.total,c.sold,c.zero,c.held,c.pending,c.conflicts)
+        G.coverage,G.sources=c,sources
+    end
+    return quotes,sources,c
 end
 
--- Resolve profitable estimates first, then held and absent payouts. Bound
--- the outstanding requests and the wait, even if WoW sends no events.
-local function verify(ranked,sources,tick)
+-- Prioritize likely winners rather than loading thousands of losing outputs
+-- in the foreground. The normal worker resumes its queue when the scan ends.
+local function verify(wanted,books,offers,opts,tick,explicit)
+    local quotes,sources,c=payouts(wanted,tick,true)
+    if c.pending==0 and not explicit then return end
     local queue,seen={},{}
     local function add(id)
         if not seen[id] then queue[#queue+1]=id seen[id]=true end
     end
-    for _,group in ipairs(ranked) do
-        if sources[group.item]=="catalog" then add(group.item) end
+    if c.pending>0 then
+        local ranked=G.solve(books,quotes,offers,opts,tick)
+        for _,group in ipairs(ranked) do
+            if sources[group.item]=="pending" then add(group.item) end
+        end
     end
-    for _,kind in ipairs({"held","missing"}) do
-        for id,source in pairs(sources) do if source==kind then add(id) end end
+    for id,reason in pairs(sources) do
+        if (reason=="pending" and (quotes[id]==nil or G.hold[id])) or
+           (explicit and (reason=="failed" or reason=="noline" or reason=="mismatch")) then add(id) end
     end
-    if #queue==0 then return false end
+    if #queue==0 then return end
     local pending,cursor,done={},1,0
     for cycle=1,100 do
+        if InCombatLockdown and InCombatLockdown() then return end
         local outstanding=0
         for id in pairs(pending) do
             if G.waitingForSell(id) then outstanding=outstanding+1
             else pending[id]=nil done=done+1 end
         end
-        for _=1,math.min(16,64-outstanding) do
+        for _=1,math.min(8,32-outstanding) do
             local id=queue[cursor]
             if not id then break end
             cursor=cursor+1
-            G.requestSell(id)
+            G.requestSell(id,true)
             if G.waitingForSell(id) then pending[id]=true else done=done+1 end
-            tick()
         end
         if done==#queue then break end
-        status("Verifying NPC payouts   "..done.." / "..#queue.."   (saved prices reused)")
-        coroutine.yield(0.10)
+        status("Checking NPC tooltips   "..done.." / "..#queue.."   (saved checks reused)")
+        coroutine.yield(0.1)
     end
-    return true
 end
 
 local function explain(opts,stats)
-    local lines={"Minimum "..G.coins(opts.minimum).."   Cap "..G.coins(opts.budget)}
+    local lines={"Min "..G.coins(opts.minimum).."   "..G.coins(opts.hourly).."/h   Cap "..G.coins(opts.budget)}
+    if stats.slow>0 then lines[#lines+1]="Some batches fell below the hourly minimum." end
+    if stats.untimed>0 then lines[#lines+1]="Unknown cast times excluded. Open professions or /wgrecipes." end
     if stats.below>0 then
         lines[#lines+1]="A smaller margin of "..G.coins(stats.below).." was below Min."
     elseif stats.lowCeiling then
-        lines[#lines+1]="Available quantities limit some profits to less than Min."
+        lines[#lines+1]="Available stock keeps some batches below Min."
     end
     if stats.overBudget>0 then lines[#lines+1]="Some batches exceed your cap or available money." end
-    if opts.learned and (not next(opts.learned) or stats.unlearned>0) then
+    if opts.requireCrafter and not next(opts.owners) then
+        lines[#lines+1]="Log in to each crafter and open their profession if needed."
+    elseif opts.requireCrafter and stats.unlearned>0 then
+        lines[#lines+1]="No recorded crafter knows every step of some routes."
+    elseif opts.learned and not next(opts.learned) then
         lines[#lines+1]="Open your professions to record learned recipes, then recalculate."
+    elseif opts.learned and stats.unlearned>0 then
+        lines[#lines+1]="Routes needing unlearned recipes were excluded."
     end
     if stats.noStock>0 then lines[#lines+1]="Some recipes lack enough listed ingredients." end
     if stats.uncertain>0 then lines[#lines+1]="Some recipes still need a confirmed yield." end
-    if G.coverage.held+G.coverage.missing>0 then
-        lines[#lines+1]="Missing or held NPC values excluded. Retry with /wgverify."
+    if G.coverage.held+G.coverage.pending>0 then
+        lines[#lines+1]="Unconfirmed payouts excluded. See /wgvendors for progress."
     end
-    if stats.below==0 and not stats.lowCeiling and stats.overBudget==0 then
+    if stats.below==0 and not stats.lowCeiling and stats.overBudget==0 and stats.slow==0 and stats.untimed==0 then
         lines[#lines+1]="No positive margin found with the priced supply and current scope."
     end
     return table.concat(lines,"\n")
 end
 
+-- Preview never changes the character's balance, saved Cap or scan time.
+function G.lotBudget()
+    return G.previewBudget or math.min(config.budget or math.huge,GetMoney())
+end
+
 local function priceAndRank(tick,restoreView,checkNew)
     local opts={minimum=config.minimum,goal=math.max(config.minimum,config.goal),limit=config.limit,
-                budget=math.min(config.budget or math.huge,GetMoney()),yields={},ranges={}}
+                budget=G.lotBudget(),yields={},ranges={}}
+    opts.hourly,opts.setup,opts.rank=config.hourly,config.setup,config.rank
+    opts.times,opts.ownerTimes,opts.stackSize=G.recipeTimes,G.ownerTimes,G.stackSize
     local scope=config.scope
     if scope=="Direct" then opts.directOnly=true
     elseif scope=="Learned" then opts.learned=WoWGoldCharacter.known
+    elseif scope=="Account Learned" then opts.requireCrafter=true
     elseif scope~="All" then opts.prof=scope opts.craftsOnly=true end
+    opts.owners=G.recipeOwners or {}
+    opts.currentCrafter=G.currentCrafter
+    opts.confirmedOnly=config.confirmedOnly
     local wanted={}
     for id in pairs(G.books) do
         G.discoverVendor(id)
@@ -320,45 +259,49 @@ local function priceAndRank(tick,restoreView,checkNew)
     if not opts.directOnly then
         for rid,r in pairs(G.recipes) do
             local id=r[1]
-            if (not opts.prof or opts.prof==r[3]) and (not opts.learned or opts.learned[id]) then
+            if (not opts.prof or opts.prof==r[3]) and (not opts.learned or opts.learned[id]) and
+               (not opts.requireCrafter or opts.owners[rid]) then
                 wanted[id]=true
             end
-            local range=WoWGoldCharacter.ranges[rid]
+            local range=G.recipeRanges and G.recipeRanges[rid]
             if type(range)=="table" and range.item==id and positive(range.min) and
                     positive(range.max) and range.max>=range.min then
                 opts.yields[rid],opts.ranges[rid]=range.min,range
-            elseif #byOutput[id]==1 and positive(WoWGoldCharacter.known[id]) then
+            elseif #G.byOutput[id]==1 and positive(WoWGoldCharacter.known[id]) then
                 -- 0.3 stored only the minimum, so the full range is still unverified.
                 opts.yields[rid]=WoWGoldCharacter.known[id]
             end
         end
         if opts.learned then
             opts.learnedRecipes=WoWGoldCharacter.learned
-            opts.byOutput=byOutput
+            opts.byOutput=G.byOutput
         end
     end
     local offers=merchantOffers()
-    local function rank()
-        local quotes,sources=payouts(wanted,tick)
-        opts.sources=sources
-        status("Comparing batches   /   "..G.rows.." buyout rows   /   "..G.coverage.total.." NPC candidates")
-        return G.solve(G.books,quotes,offers,opts,tick)
+    if checkNew or (not G.vendorPaused() and G.vendorState.running) then
+        status("Prioritizing vendor checks for this market...")
+        verify(wanted,G.books,offers,opts,tick,checkNew=="retry")
     end
-    local ranked,stats=rank()
-    if checkNew and verify(ranked,opts.sources,tick) then ranked,stats=rank() end
+    local quotes,sources=payouts(wanted,tick,false)
+    opts.sources=sources
+    status("Comparing batches   /   "..G.rows.." buyout rows   /   "..G.coverage.usable.." eligible NPC outputs")
+    local ranked,stats=G.solve(G.books,quotes,offers,opts,tick)
     G.emptyReason=#ranked==0 and explain(opts,stats) or nil
     local plans={}
-    for index,g in ipairs(ranked) do plans[index]=g.preferred or g.first end
+    if not G.previewBudget then
+        for index,g in ipairs(ranked) do plans[index]=g.pick end
+    end
     G.results=ranked
     G.publish(plans,G.scanTime)
-    G.chosen,G.page,G.lotMode=1,1,"preferred"
+    G.chosen,G.page,G.lotMode=1,1,config.rank=="afk" and "best" or config.rank
     if restoreView then
         for index,g in ipairs(ranked) do
             local rid=g.best.plan and g.best.plan[1] or 0
             if g.item==restoreView.item and rid==restoreView.recipe then
                 G.chosen,G.page=index,math.ceil(index/5)
-                if restoreView.mode=="best" or restoreView.mode=="first" then
-                    G.lotMode=restoreView.mode
+                local mode=restoreView.mode
+                if restoreView.rank==config.rank and (mode=="best" or mode=="first" or mode=="fast" or mode=="roi" or mode=="preferred") then
+                    G.lotMode=mode
                 end
                 break
             end
@@ -366,15 +309,18 @@ local function priceAndRank(tick,restoreView,checkNew)
     end
     local selected=ranked[G.chosen]
     G.select(selected and (selected[G.lotMode] or selected.first))
-    status((G.restored and "Saved scan   /   " or "")..#ranked.." matches   /   "..G.rows.." buyout rows")
-    print("WoWGold: "..G.status.."   "..G.coverageText)
+    G.lastRank=config.rank
+    local plural=#ranked==1 and " match" or " matches"
+    local rows=BreakUpLargeNumbers and BreakUpLargeNumbers(G.rows) or tostring(G.rows)
+    status((G.restored and "Saved scan   /   " or "")..#ranked..plural.."   /   "..rows.." buyout rows")
+    print((G.previewBudget and "WoWGold PREVIEW ONLY: " or "WoWGold: ")..G.status.."   "..G.coverageText)
     if G.emptyReason then print(G.emptyReason) end
 end
 
 local function view()
     local selected=G.results[G.chosen or 1]
     if selected then
-        return {item=selected.item,mode=G.lotMode,recipe=selected.best.plan and selected.best.plan[1] or 0}
+        return {item=selected.item,mode=G.lotMode,rank=G.lastRank,recipe=selected.best.plan and selected.best.plan[1] or 0}
     end
 end
 
@@ -386,6 +332,17 @@ function G.recalculate(checkNew)
     local selection=view()
     session(G.scanTime)
     job(function(tick) priceAndRank(tick,selection,checkNew) end)
+end
+
+function G.preview(budget)
+    if G.busy or waiting then return end
+    if budget and (not G.books or not recent(G.scanTime)) then
+        status("Preview requires a recent scan. Open the auctioneer and scan first.")
+        return
+    end
+    G.previewBudget=budget
+    if not recent(G.scanTime) then session(G.scanTime) end
+    G.recalculate()
 end
 
 local function restore()
@@ -459,6 +416,7 @@ end
 
 function G.scan()
     if G.busy or waiting then return end
+    if G.previewBudget then status("End preview before requesting a new scan.") return end
     local ok,why=allowed()
     if not ok then status(why) return end
     if not AH or not AH.ReplicateItems then status("This client has no full scan API.") return end
@@ -512,15 +470,23 @@ local function settle(token,previous)
 end
 
 for _,event in ipairs({"AUCTION_HOUSE_SHOW","AUCTION_HOUSE_CLOSED","REPLICATE_ITEM_LIST_UPDATE",
-    "TRADE_SKILL_SHOW","TRADE_SKILL_LIST_UPDATE","PLAYER_LOGIN","PLAYER_LOGOUT"}) do frame:RegisterEvent(event) end
+    "PLAYER_LOGIN","PLAYER_LOGOUT"}) do frame:RegisterEvent(event) end
 frame:SetScript("OnEvent",function(_,event)
     if event=="PLAYER_LOGIN" then
         if WoWGoldCharacter and WoWGoldCharacter.settings then
             for k,v in pairs(WoWGoldCharacter.settings) do config[k]=v end
         end
+        -- Old settings may include a test minimum or the former 5,000-unit cap.
+        config.minimum=math.max(config.minimum,G.limits.net)
+        config.goal=math.max(config.minimum,config.goal)
+        config.hourly=math.max(config.hourly,G.limits.hourly)
+        config.limit=math.max(config.limit,G.limits.volume)
+        if not positive(config.setup) or config.setup>86400 then config.setup=G.limits.setup end
+        if not ({fast=true,best=true,roi=true,afk=true})[config.rank] then config.rank="fast" end
+        WoWGoldCharacter.settings=config
         C_Timer.After(0,restore)
     elseif event=="PLAYER_LOGOUT" and WoWGoldCharacter then
-        WoWGoldCharacter.scanView=view() or WoWGoldCharacter.scanView
+        if not G.previewBudget then WoWGoldCharacter.scanView=view() or WoWGoldCharacter.scanView end
     elseif event=="AUCTION_HOUSE_SHOW" then
         opened=true
         if G.refresh then G.refresh() end
@@ -530,7 +496,5 @@ frame:SetScript("OnEvent",function(_,event)
     elseif event=="REPLICATE_ITEM_LIST_UPDATE" and waiting then
         local token=generation
         C_Timer.After(1.5,function() settle(token,AH.GetNumReplicateItems()) end)
-    elseif event=="TRADE_SKILL_SHOW" or event=="TRADE_SKILL_LIST_UPDATE" then
-        updateTradeSkill()
     end
 end)

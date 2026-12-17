@@ -9,7 +9,7 @@ import sys
 import time
 
 from engine import Model, coins, money, solve
-from market import DATA, ROOT, Feed, dump, read, positive
+from market import DATA, ROOT, Feed, dump, read, positive, write
 import probe
 import reports
 
@@ -30,6 +30,9 @@ def arguments(argv):
         p.add_argument("--profession",help="One crafting profession, e.g. Leatherworking")
         p.add_argument("--min-profit",help="Whole copper/silver/gold, e.g. 2g50s")
         p.add_argument("--goal",help="Preferred profit, e.g. 3g")
+        p.add_argument("--min-hourly", help="Minimum projected net per hour, e.g. 5g")
+        p.add_argument("--setup-seconds", type=int, help="Shopping, mail and travel allowance per lot")
+        p.add_argument("--rank", choices=["fast","best","roi","afk"], help="Gold/hour, net, ROI or crafts by net")
         p.add_argument("--budget",help="Maximum total cost per lot, e.g. 50g")
         p.add_argument("--max-batch",type=int,help="Maximum final crafts or direct units")
         p.add_argument("--expenses",help="Fixed expense per batch, e.g. 10s")
@@ -40,6 +43,8 @@ def arguments(argv):
     p = commands.add_parser("verify",help="Record a manually confirmed NPC sell price per unit")
     p.add_argument("id",type=int)
     p.add_argument("price",help="Per unit, e.g. 1g15s85c, 0c for unsellable, or clear")
+    p = commands.add_parser("vendors", help="Export the saved vendor eligibility table without a new scan")
+    p.add_argument("--held-only", action="store_true", help="Only write excluded and unresolved items")
     commands.add_parser("history",help="Last 12 recorded full scans")
     commands.add_parser("install-probe",help="Opt in to installing the read-only addon")
     commands.add_parser("sync",help="Copy the generated item list to an installed probe")
@@ -73,6 +78,13 @@ def options(args, cfg):
         return money(val) if val is not None else None
     minimum = amount("min_profit","minimum_profit")
     goal = amount("goal","preferred_profit")
+    hourly = amount("min_hourly","minimum_per_hour")
+    setup = cfg["setup_seconds"] if args.setup_seconds is None else args.setup_seconds
+    rank = args.rank or cfg["ranking"]
+    if minimum is None or minimum < 20000 or hourly is None or hourly < 50000:
+        raise ValueError("Recommendation minimums are 2g per lot and 5g per hour")
+    if not positive(setup) or setup > 86400 or rank not in ("fast", "best", "roi", "afk"):
+        raise ValueError("Choose a valid ranking and 1 to 86400 seconds of setup time")
     maximum = cfg["max_batch"] if args.max_batch is None else args.max_batch
     lookups = cfg["book_requests"] if args.books is None else args.books
     qty = getattr(args,"qty",None)
@@ -89,7 +101,7 @@ def options(args, cfg):
     return dict(maximum=maximum,minimum=minimum,preferred=max(goal,minimum),
                 budget=amount("budget","budget"),expenses=amount("expenses","batch_expenses"),
                 mode=args.mode,prof=args.profession,verified=args.verified_only,
-                requests=lookups,qty=qty)
+                requests=lookups,qty=qty,hourly=hourly,setup_seconds=setup,rank=rank)
 
 
 def manual():
@@ -118,7 +130,10 @@ def run(args, *, cached_only=False):
     opts = options(args,cfg)
     feed = Feed(offline=args.offline or cached_only)
     m, cat = feed.load()
-    checks,offers,events,cfg["client_yields"] = probe.read_probe(cfg)
+    (checks, offers, events, cfg["client_yields"], cfg["vendor_screen"],
+     cfg["cast_times"], cfg["stack_sizes"]) = probe.read_probe(cfg, include_screen=True, include_times=True)
+    if cfg["vendor_screen"] is None:
+        feed.warnings.append("No 0.5.2 tooltip cache. Desktop figures are unscreened research estimates.")
     if events and args.cmd != "item":
         probe.save_activity(events,reports.OUT/"activity.csv")
         print(f"Probe activity: {len(events)} observations. Cash rows can overlap sale matches.")
@@ -144,6 +159,9 @@ def run(args, *, cached_only=False):
     # Each scan has a bounded number of new detail downloads. On repeated
     # runs reuse all matching books, even when the allowance is zero.
     rows = solve(model,feed,**opts)
+    if model.reasons["missing craft time"]:
+        feed.warnings.append(f'{model.reasons["missing craft time"]} candidate routes lack cast times. '
+                             'Open your profession and use /reload to save the measurements.')
     age = max(0,int((time.time()-model.stamp/1000)//60))
     summary = dict(snapshot=model.stamp,when=timestamp(model.stamp),
                    stale=age>=cfg["stale_minutes"],age=age,
@@ -192,10 +210,27 @@ def watch(args):
         time.sleep(10)
 
 
+def export_vendors(held_only=False):
+    saved = probe.saved_file()
+    if not saved:
+        raise ValueError("No vendor cache found. Use /reload after the add-on finishes.")
+    names = {}
+    if (DATA/"recipes.json").is_file():
+        names.update({int(k): v.get("name") for k, v in read(DATA/"recipes.json")["items"].items()})
+    if (DATA/"market.json").is_file():
+        names.update({x["id"]: x.get("name") for x in read(DATA/"market.json")["items"]})
+    contents = probe.vendor_csv(saved.read_text(encoding="utf-8-sig"), names, time.time(), held_only=held_only)
+    path = reports.OUT / ("vendor_holds.csv" if held_only else "vendor_checks.csv")
+    write(path, contents)
+    print("Vendor checks exported to", path)
+
+
 def main(argv=None):
     args = arguments(sys.argv[1:] if argv is None else argv)
     if args.cmd=="verify":
         record_price(args)
+    elif args.cmd=="vendors":
+        export_vendors(args.held_only)
     elif args.cmd=="history":
         reports.history()
     elif args.cmd=="watch":

@@ -42,7 +42,8 @@ def setup(prices, payouts, recipes=(), offers=None, checks=None, **cfg):
 
 
 def run(db, **opts):
-    args=dict(maximum=1000,minimum=20000,preferred=30000)
+    # These economic fixtures intentionally include sub-threshold margins.
+    args=dict(maximum=1000,minimum=20000,preferred=30000,hourly=0,rank="best")
     return solve(db,Feed(offline=True),**{**args,**opts})
 
 
@@ -163,6 +164,62 @@ class ReferenceData(unittest.TestCase):
             self.assertEqual(checks["15"]["copper"],0)
             self.assertEqual(checks["16"]["source"],"bundled")
 
+    def test_vendor_screen_gates_direct_and_crafted_outputs_only(self):
+        ids = (1, 2, 3, 4, 5530)
+        checks = {str(k): dict(copper=125, timestamp=199999, source="client", build=71427) for k in ids}
+        text = """
+        ["build"] = "71427",
+        ["screenVersion"] = 1,
+        ["V:1"] = "noline|125|0|190000|71427",
+        ["V:2"] = "match|125|125|190000|71427",
+        ["V:3"] = "mismatch|125|80|190000|71427",
+        ["V:4"] = "match|125|125|190000|71427",
+        ["X:4"] = "71427",
+        ["V:5530"] = "match|125|125|190000|71427",
+        """
+        screen = probe.vendor_screen(text, 200000)
+        db = setup({k: [(1, 10)] for k in ids}, {k: 125 for k in ids},
+                   [rec(101, 2, [(1, 2)]), rec(102, 3, [(1, 2)])], checks=checks, vendor_screen=screen)
+        results = run(db, minimum=1)
+        self.assertEqual({(r["item"], r["recipe"]) for r in results}, {(2, 0), (2, 101)})
+        self.assertTrue(all("sale untested" in reports.grade(r) for r in results))
+        self.assertEqual(run(setup({5530: [(1, 10)]}, {5530: 125}, checks=checks), minimum=1), [])
+
+    def test_wrong_build_or_bad_tooltip_evidence_never_unlocks_a_price(self):
+        text = """
+        ["build"] = "71427",
+        ["screenVersion"] = 1,
+        ["V:1"] = "match|125|125|190000|71428",
+        ["V:2"] = "match|125|125|200001|71427",
+        ["V:3"] = "match|125|124|190000|71427",
+        ["V:4"] = "match|125|125|190000|71427", unexpected()
+        ["V:5"] = "match|125|125|190000|71427",
+        ["M:5"] = "125|190002|71427",
+        """
+        screen = probe.vendor_screen(text, 200000)
+        self.assertEqual(list(screen), [5])
+        self.assertEqual(screen[5]["status"], "sold")
+        checks = {"5": dict(copper=126, timestamp=199999)}
+        self.assertFalse(run(setup({5: [(1, 10)]}, {5: 125}, checks=checks, vendor_screen=screen), minimum=1))
+
+    def test_vendor_export_excludes_account_data_and_rejects_missing_lines(self):
+        text = """
+        ["build"] = "71427",
+        ["screenVersion"] = 1,
+        ["private"] = "Not for export",
+        ["S:5530"] = "125|1000|71427",
+        ["V:5530"] = "noline|125|0|1000|71427",
+        ["S:4358"] = "30|1000|71427",
+        ["V:4358"] = "match|30|30|1000|71427",
+        """
+        export = probe.vendor_csv(text, {4358: "=test"}, 2000)
+        self.assertNotIn("Not for export", export)
+        rows = {r[0]: r for r in csv.reader(io.StringIO(export))}
+        self.assertEqual(rows["5530"][2:7], ["No", "Merchant refused", "125", "", ""])
+        self.assertEqual(rows["4358"][1:7], ["'=test", "Yes", "Tooltip agrees", "30", "30", "30"])
+        held = probe.vendor_csv(text, {}, 2000, held_only=True)
+        self.assertFalse(any(r[0]=="4358" for r in csv.reader(io.StringIO(held))))
+
     def test_output_ranges_from_saved_build(self):
         text = """
         ["build"] = "71427",
@@ -273,6 +330,89 @@ class Batches(unittest.TestCase):
             db=setup(data,prices,checks={"273131":{"copper":p,"timestamp":ts}})
             self.assertEqual(len(run(db,verified=True)),n)
         self.assertEqual(run(setup({1:[(2,3)]},{1:4}),verified=True),[])
+
+
+class HourlyFilters(unittest.TestCase):
+    def ranked(self,db,**kw):
+        params=dict(maximum=50000,budget=600000,minimum=20000,preferred=30000)
+        return solve(db,Feed(offline=True),**{**params,**kw})
+
+    def test_production_settings_and_migration(self):
+        args=profit.arguments(["scan"])
+        opts=profit.options(args,profit.settings())
+        self.assertEqual((opts["minimum"],opts["preferred"],opts["hourly"],opts["budget"]),
+                         (20000,30000,50000,600000))
+        self.assertEqual((opts["maximum"],opts["setup_seconds"],opts["rank"]),(50000,120,"fast"))
+        for flag,val in (("--min-profit","1g99s99c"),("--min-hourly","4g99s99c"),("--setup-seconds","0")):
+            with self.assertRaises(ValueError):
+                profit.options(profit.arguments(["scan",flag,val]),profit.settings())
+
+    def test_rate_and_net_are_independent_inclusive_requirements(self):
+        def sim(cost,ms):
+            return self.ranked(setup({1:[(cost,1)]},{2:20100},[rec(99,2,[(1,1)])],
+                                     cast_times={99:dict(item=2,ms=ms)}))
+        exact=sim(100,1318000)[0]
+        self.assertEqual((exact["profit"],exact["duration_ms"],exact["copper_per_hour"]),(20000,1440000,50000))
+        self.assertIsNone(exact["preferred_lot"])
+        self.assertFalse(sim(100,1318001))
+        self.assertFalse(sim(101,1))
+        self.assertFalse(self.ranked(setup({1:[(40,10)]},{1:80})))
+
+    def test_volume_rate_tail_and_roi(self):
+        db=setup({1:[(50,20000)]},{1:52},stack_sizes={1:200})
+        big=self.ranked(db)[0]
+        self.assertEqual((big["runs"],big["spent"],big["profit"],big["first"]),(12000,600000,24000,10000))
+        self.assertEqual(big["duration_ms"],240000)
+        self.assertEqual(self.ranked(db,maximum=5000),[])
+        self.assertEqual(self.ranked(db,budget=499999),[])
+        self.assertEqual(self.ranked(db,rank="afk"),[])
+        db=setup({1:[(300,100),(499,500)]},{1:500})
+        self.assertEqual(self.ranked(db)[0]["runs"],100)
+        self.assertEqual(self.ranked(db,rank="roi")[0]["runs"],100)
+        best=self.ranked(db,rank="best")[0]
+        self.assertEqual((best["runs"],best["profit"]),(266,20166))
+        self.assertGreaterEqual(best["copper_per_hour"],50000)
+        self.assertEqual(self.ranked(db,hourly=120000),[])
+
+    def test_all_steps_and_dynamite(self):
+        db=setup({2835:[(6,1000)],2589:[(24,1000)]},{4358:30},
+                 [rec(2413,4357,[(2835,1)]),rec(2414,4358,[(4357,1),(2589,1)],2)],
+                 cast_times={2413:dict(item=4357,ms=5125),2414:dict(item=4358,ms=5125)},
+                 stack_sizes={4358:20},stale_minutes=120)
+        self.assertEqual(self.ranked(db),[])
+        lot=self.ranked(db,item=4358,qty=1000)[0]
+        self.assertEqual((lot["profit"],lot["craft_ms"],lot["duration_ms"],lot["copper_per_hour"]),
+                         (30000,10250000,10570000,10217))
+        self.assertFalse(lot["qualifies"])
+        db.times.pop(2413)
+        unknown=self.ranked(db,item=4358,qty=1000)[0]
+        self.assertIsNone(unknown["copper_per_hour"])
+        self.assertFalse(unknown["qualifies"])
+        self.assertNotIn("item=4358,",probe.watchlist(db,[dict(lot,minimum_lot=None,preferred_lot=None)],20000)[0])
+
+    def test_buy_instead_of_craft_when_faster(self):
+        db=setup({1:[(1,120)],2:[(100,90)]},{3:1000},[rec(1,2,[(1,1)],2),rec(2,3,[(2,3)])],
+                 cast_times={1:dict(item=2,ms=120000),2:dict(item=3,ms=1000)})
+        lot=self.ranked(db)[0]
+        self.assertEqual([s["id"] for s in lot["steps"]],[2])
+        self.assertEqual((lot["runs"],lot["craft_ms"]),(30,30000))
+        db.times.pop(1)
+        self.assertEqual(self.ranked(db)[0]["craft_ms"],30000)
+
+    def test_build_scoped_times_and_stack_records(self):
+        text = """
+        ["build"] = "71427",
+        ["T:2413"] = "4357|3918|5125|71427",
+        ["T:2414"] = "4358|3919|5125|71426",
+        ["T:12"] = "112|113|0|71427",
+        ["T:13"] = "113|114|1|71427",unexpected()
+        ["K:4358"] = "20|71427",
+        ["K:4357"] = "20|71426",
+        """
+        times,stacks=probe.parse_times(text)
+        self.assertEqual(times,{2413:dict(item=4357,spell=3918,ms=5125)})
+        self.assertEqual(stacks,{4358:20})
+        self.assertFalse(self.ranked(setup({1:[(5,100)]},{3:500},[rec(2413,3,[(1,1)])],cast_times=times)))
 
 
 class Integration(unittest.TestCase):

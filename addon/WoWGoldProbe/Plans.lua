@@ -25,22 +25,50 @@ local function item(id)
     return names[id] or ("#"..id)
 end
 data.coins, data.name = coins, item
+function data.rateText(rate)
+    if not rate then return "rate unknown" end
+    return string.format("%.2fg/h",math.floor(rate/100)/100)
+end
+function data.duration(ms)
+    if not ms then return "unknown" end
+    local sec=math.ceil(ms/1000)
+    if sec>=3600 then return string.format("%dh %02dm %02ds",math.floor(sec/3600),math.floor(sec/60)%60,sec%60) end
+    return string.format("%dm %02ds",math.floor(sec/60),sec%60)
+end
 local function stale()
     local age = GetServerTime() - (data.snapshot or 0)
     return age < 0 or age >= (data.maxAge or data.scanLifetime)
 end
+-- Older optional desktop watchlists carry no duration and cannot qualify.
+function data.meetsFloors(plan)
+    return plan and plan.ms and plan.ms>0 and plan.spent<=data.lotBudget()
+       and plan.units*plan.sell-plan.spent>=data.config.minimum
+       and (plan.units*plan.sell-plan.spent)*3600000>=data.config.hourly*plan.ms
+end
+local function previewOnly()
+    if not data.previewBudget then return false end
+    print("WoWGold: preview only. Use /wgpreview off to return to your balance.")
+    return true
+end
 local function check(plan)
+    if previewOnly() then return false end
     if stale() then
         print("WoWGold: expired plan. Use /wgscan at the Alliance AH.")
         return false
     end
-    local sell=data.sell(plan.item)
+    if not data.meetsFloors(plan) then
+        print("WoWGold: missing time, insufficient funds or below thresholds. Recalculate.")
+        return false
+    end
+    local sell=data.eligibleSell(plan.item)
     if sell==nil or sell~=plan.sell then
         print("WoWGold: NPC payout missing or changed. Use /wgverify before shopping.")
         return false
     end
-    if plan.payoutSource=="conflict" then
-        print("WoWGold: client and catalog disagree. Check the exact item's payout.")
+    local bill=data.comparison(plan)
+    if bill and (bill.overCap or bill.below or bill.slow or bill.blocked>0) then
+        print("WoWGold: live bill no longer qualifies. Check the updated costs.")
+        return false
     end
     return true
 end
@@ -52,12 +80,10 @@ function data.yieldText(step)
 end
 function data.grade(lot)
     if lot.disputed then return "Disputed yield" end
-    if lot.payoutSource=="conflict" then return "NPC conflict" end
+    if lot.payoutSource~="match" and lot.payoutSource~="sold" then return "On hold" end
     if lot.estimatedYield then return "Est. yield" end
     if lot.estimatedShop then return "Est. shop" end
-    if not lot.verifiedInputs then return "Est. NPC" end
-    if lot.payoutSource=="bundled" then return "Bundled NPC" end
-    return lot.variable and "Client min" or "Client NPC"
+    return lot.payoutSource=="sold" and "Sale observed" or "Tooltip only"
 end
 
 -- A server quote is meaningful only for the item and quantity in the open
@@ -85,17 +111,19 @@ function data.comparison(lot)
     end
     if total==0 then return end
     local result={total=total,matched=matched,blocked=blocked}
-    local payout=data.sell(lot.item)
-    if payout~=nil and payout~=lot.sell then
+    local payout,evidence=data.eligibleSell(lot.item)
+    if payout~=lot.sell then
         result.changed=true
         return result
     end
     if matched==total then
         result.spent=bill
         result.net=lot.units*lot.sell-bill
-        result.overCap=bill>math.min(GetMoney(),data.config.budget or math.huge)
+        result.overCap=bill>data.lotBudget()
         result.below=result.net<data.config.minimum
-        result.verified=lot.verifiedInputs and payout==lot.sell
+        result.rate=data.rate(result.net,lot.ms)
+        result.slow=not result.rate or result.rate<data.config.hourly
+        result.verified=lot.verifiedInputs and evidence=="sold"
     end
     return result
 end
@@ -105,9 +133,9 @@ function data.compareText(lot)
     if c.changed then return "NPC payout changed. Recalculate before shopping." end
     if c.blocked>0 then return "AH total unavailable. Check stock and quantity." end
     if not c.spent then return "Live AH totals "..c.matched.."/"..c.total..". Search each material." end
-    local label=c.verified and "Verified inputs" or "Estimate"
-    local alert=(c.overCap and "  OVER CAP" or "")..(c.below and "  BELOW MIN" or "")
-    return "Live bill "..coins(c.spent).."  net "..coins(c.net).."\n"..label..alert
+    local alert=(c.overCap and " OVER CAP" or "")..(c.below and " BELOW MIN" or "")..(c.slow and " LOW RATE" or "")
+    local label=alert~="" and ("|cffff8066HOLD"..alert.."|r") or (c.verified and "Sale observed" or "Estimate")
+    return "Live bill "..coins(c.spent).."  net "..coins(c.net).."\n"..data.rateText(c.rate).."   "..label
 end
 local function part(x,lot)
     local line=item(x[1])
@@ -124,16 +152,20 @@ local function part(x,lot)
 end
 function data.printPlan(plan)
     if stale() then print("WoWGold: expired plan. Use /wgscan.") return end
-    local payout=data.sell(plan.item)
-    if payout~=nil and payout~=plan.sell then
-        print("WoWGold: NPC payout changed. Recalculate before shopping.")
-        return
-    end
+    if not check(plan) then return end
     print("WoWGold | "..item(plan.item).." x"..plan.units.."   planned cost "..coins(plan.spent)..
           "   projected net "..coins(plan.units*plan.sell-plan.spent).."   "..data.grade(plan))
-    print("NPC per unit "..coins(plan.sell).."   "..(plan.payoutSource or "desktop estimate"))
+    print("Estimated "..data.duration(plan.ms).." / "..data.rateText(plan.rate).." / crafting "..data.duration(plan.craftMs))
+    if plan.plan then print("Crafter: "..(plan.crafter or "none recorded for this complete route")) end
+    local _,evidence=data.eligibleSell(plan.item)
+    local basis=evidence=="sold" and "sale observed" or "tooltip price / sale untested"
+    if data.vendor[plan.item] and data.vendor[plan.item]~=plan.sell then basis=basis.." / catalog differs" end
+    print("NPC per unit "..coins(plan.sell).."   "..basis)
     for _,x in ipairs(plan.inputs) do part(x,plan) end
-    for _,x in ipairs(plan.steps) do print("Craft "..x[2].." x "..item(x[1]).."   "..data.yieldText(x)) end
+    for _,x in ipairs(plan.steps) do
+        print("Craft "..x[2].." x "..item(x[1]).."   "..data.yieldText(x)..
+              (x[6] and string.format("   %.3fs each",x[6]/1000) or ""))
+    end
     local summary=data.compareText(plan)
     if summary~="" then print(summary) end
     print("Confirm the exact item, payout and final bill before buying.")
@@ -141,6 +173,7 @@ end
 
 SLASH_WOWGOLDPLAN1 = "/wgplan"
 SlashCmdList.WOWGOLDPLAN = function(message)
+    if previewOnly() then return end
     local index=tonumber(message)
     if #plans==0 then print("WoWGold: "..(data.emptyReason or "Open /wg to check the scan.")) return end
     if stale() then print("WoWGold: plans expired. Use /wgscan at the Alliance AH.") return end
@@ -148,20 +181,25 @@ SlashCmdList.WOWGOLDPLAN = function(message)
         cursor=0
         print("WoWGold | US Normal Alliance only. Select with /wgplan 1")
         for i,p in ipairs(plans) do
-            print(i..". "..item(p.item).." x"..p.units.."   projected "..coins(p.units*p.sell-p.spent).."   "..data.grade(p))
+            if data.meetsFloors(p) and data.eligibleSell(p.item)==p.sell then
+                print(i..". "..item(p.item).." x"..p.units.."   projected "..coins(p.units*p.sell-p.spent).."   "..data.grade(p).."   "..data.rateText(p.rate)..
+                    (p.plan and ("   "..(p.crafter or "no crafter recorded")) or ""))
+            end
         end
         return
     end
     local plan=plans[index]
+    if not check(plan) then return end
     if current~=plan then data.select(plan) else cursor=0 end
     if data.results[index] then
-        data.chosen,data.page,data.lotMode=index,math.ceil(index/5),"preferred"
+        data.chosen,data.page,data.lotMode=index,math.ceil(index/5),data.config.rank=="afk" and "best" or data.config.rank
         data.refresh()
     end
     data.printPlan(plan)
 end
 SLASH_WOWGOLDNEXT1 = "/wgnext"
 SlashCmdList.WOWGOLDNEXT = function()
+    if previewOnly() then return end
     if not current then print("Select a lot with /wgplan 1 first.") return end
     if not check(current) then return end
     if cursor>=#current.inputs then print("End of shopping list. Use /wgplan to reset.") return end

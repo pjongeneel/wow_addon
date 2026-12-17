@@ -102,10 +102,73 @@ def vendor_bundle(build, path=SOURCE/"VendorPrices.lua"):
             if 0 < int(k) < 2**31 and int(price) < 2**53}
 
 
-def read_probe(cfg):
+SCREEN = re.compile(r'^\s*\["V:(\d+)"\]\s*=\s*"(match|noline|mismatch|zero)\|(\d+)\|(\d+)\|(\d+)\|(\d+)",?\s*$')
+MATCHED = re.compile(r'^\s*\["M:(\d+)"\]\s*=\s*"(\d+)\|(\d+)\|(\d+)",?\s*$')
+BLOCKED = re.compile(r'^\s*\["X:(\d+)"\]\s*=\s*"(\d+)",?\s*$')
+
+
+def vendor_screen(text, now):
+    """Read independent evidence without treating a sellPrice field as a sale."""
+    if '["screenVersion"]' not in text:
+        return None  # Older standalone installations provide estimates only.
+    builds = BUILD.findall(text)
+    if len(builds) != 1 or not re.search(r'^\s*\["screenVersion"\]\s*=\s*1,?\s*$', text, re.M):
+        return {}
+    build = int(builds[0])
+    rows, sales, blocks = {}, {}, set()
+    for line in text.splitlines():
+        if m := SCREEN.fullmatch(line):
+            item, raw, tip, stamp, version = map(int, (m[1], m[3], m[4], m[5], m[6]))
+            if not (version == build and 0 < item < 2**31 and 0 < stamp <= now and max(raw, tip) < 2**53):
+                continue
+            kind = m[2]
+            if kind == "match" and (raw == 0 or tip != raw):
+                continue
+            rows[item] = dict(status=kind, raw=raw, tooltip=tip if kind != "noline" else None, timestamp=stamp)
+        elif m := MATCHED.fullmatch(line):
+            item, price, stamp, version = map(int, m.groups())
+            if version == build and 0 < stamp <= now and 0 < price < 2**53:
+                sales[item] = price
+        elif m := BLOCKED.fullmatch(line):
+            if int(m[2]) == build:
+                blocks.add(int(m[1]))
+    for item, price in sales.items():
+        row = rows.get(item)
+        if row and row["status"] == "match" and row["raw"] == price:
+            row["status"] = "sold"
+    for item in blocks:
+        rows.setdefault(item, {})["status"] = "blocked"
+    return rows
+
+
+TIMING = re.compile(r'^\s*\["T:(\d+)"\]\s*=\s*"(\d+)\|(\d+)\|(\d+)\|(\d+)",?\s*$')
+STACK = re.compile(r'^\s*\["K:(\d+)"\]\s*=\s*"(\d+)\|(\d+)",?\s*$')
+
+
+def parse_times(text):
+    """Only accept same-build numeric records. Never execute saved Lua."""
+    times, stacks = {}, {}
+    builds = BUILD.findall(text)
+    if len(builds) != 1:
+        return times, stacks
+    build = int(builds[0])
+    for line in text.splitlines():
+        if m := TIMING.fullmatch(line):
+            rid, item, spell, ms, version = map(int, m.groups())
+            if version == build and 0 < ms <= 3600000 and all(0 < x < 2**31 for x in (rid, item, spell)):
+                times[rid] = dict(item=item, spell=spell, ms=ms)
+        elif m := STACK.fullmatch(line):
+            item, size, version = map(int, m.groups())
+            if version == build and 0 < item < 2**31 and 0 < size < 2**31:
+                stacks[item] = size
+    return times, stacks
+
+
+def read_probe(cfg, *, include_screen=False, include_times=False):
     f = saved_file()
     if not f:
-        return {}, {}, [], {}
+        result = ({}, {}, [], {}, None) if include_screen else ({}, {}, [], {})
+        return (*result, {}, {}) if include_times else result
     data = f.read_text(encoding="utf-8-sig")
     checks, offers = parse(data, time.time(), cfg["verification_hours"]*3600, keep_sells=True)
     match = BUILD.search(data)
@@ -113,7 +176,54 @@ def read_probe(cfg):
         build = int(match[1])
         for item,price in vendor_bundle(build).items():
             checks.setdefault(str(item),dict(copper=price,timestamp=0,source="bundled",build=build))
-    return checks, offers, activity(data), parse_yields(data)
+    result = checks, offers, activity(data), parse_yields(data)
+    if include_screen:
+        result = (*result, vendor_screen(data, time.time()))
+    return (*result, *parse_times(data)) if include_times else result
+
+
+def vendor_csv(text, names, now, *, held_only=False):
+    """Export a local review list with no player IDs, auction history or transactions."""
+    screen = vendor_screen(text, now)
+    versions = BUILD.findall(text)
+    if screen is None or len(versions) != 1 or not re.search(r'^\s*\["screenVersion"\]\s*=\s*1,?\s*$', text, re.M):
+        raise ValueError("Use /reload or log out with WoWGold 0.5.2 to save vendor checks.")
+    build = int(versions[0])
+    lookup = vendor_bundle(build)
+    local, _ = parse(text, now, 0, keep_sells=True)
+    lookup.update({int(key): row["copper"] for key, row in local.items()})
+    catalog = (SOURCE / "Catalog.lua").read_text(encoding="utf-8-sig").split("G.vendor = {", 1)[1]
+    refs = {int(k): int(p) for k, p in re.findall(r"^\[(\d+)\]=(\d+),$", catalog, re.M)}
+    rows = []
+    for item in set(refs) | set(lookup) | set(screen):
+        row = screen.get(item, {})
+        raw, tip = lookup.get(item), row.get("tooltip")
+        status = row.get("status")
+        if item == 5530:
+            label = "Merchant refused"
+        elif status == "blocked":
+            label = "Manually blocked"
+        elif raw == 0:
+            label = "Zero item value"
+        elif raw is None or row.get("raw") != raw:
+            label = "Unresolved"
+        else:
+            label = {"sold": "Sale observed", "match": "Tooltip agrees",
+                     "noline": "No sell line", "mismatch": "Price mismatch"}.get(status, "Unresolved")
+        eligible = label in ("Tooltip agrees", "Sale observed")
+        if held_only and eligible:
+            continue
+        name = names.get(item) or f"Item #{item}"
+        if name.lstrip().startswith(("=", "+", "-", "@")):
+            name = "'" + name
+        rows.append((item, name, "Yes" if eligible else "No", label, raw, tip,
+                     raw if eligible else None, refs.get(item), build))
+    stream = io.StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(["Item ID", "Item name", "Eligible", "Evidence", "Item data (copper)",
+                     "Tooltip (copper)", "Optimizer payout (copper)", "Catalog (copper)", "WoW build"])
+    writer.writerows(sorted(rows, key=lambda r: (r[2], r[3], -(r[4] or 0), r[1], r[0])))
+    return "\ufeff" + stream.getvalue()
 
 
 EVENT = re.compile(r'^\s*\["L:(\d+)"\]\s*=\s*"(commodity|item|crafted|auction_cash|merchant_cash|sale_match)\|(\d+)\|(\d+)\|(-?\d+)\|(\d+)\|(\d+)",?\s*$')
@@ -150,9 +260,9 @@ def watchlist(model, rows, minimum):
     plans = []
     ids = list(model.holds)
     for row in rows:
-        if row["profit"]<minimum or len(plans)>=10:
+        if not row.get("qualifies", True) or row["profit"]<minimum or len(plans)>=10:
             continue
-        lot = row.get("preferred_lot") or row.get("minimum_lot") or row
+        lot = row if row.get("copper_per_hour") is not None else row.get("preferred_lot") or row.get("minimum_lot") or row
         parts, steps = [], []
         ids.append(lot["item"])
         for x in lot["inputs"]:
@@ -163,9 +273,13 @@ def watchlist(model, rows, minimum):
             output = model.recipes[x["id"]].output
             ids.append(output)
             steps.append("{"+",".join(map(num,[output,x["crafts"]]))+"}")
+        timing = ""
+        if lot.get("duration_ms"):
+            timing = (", ms="+num(lot["duration_ms"])+", craftMs="+num(lot["craft_ms"])+
+                      ", rate="+num(lot["copper_per_hour"]))
         plans.append("    {item="+num(lot["item"])+", units="+num(lot["units"])+
                      ", sell="+num(lot["sell"])+", spent="+num(lot["spent"])+
-                     ", inputs={"+",".join(parts)+"}, steps={"+",".join(steps)+"}},")
+                     timing+", inputs={"+",".join(parts)+"}, steps={"+",".join(steps)+"}},")
     ids.extend(r["item"] for r in rows[:70])
     ids.extend(k for k,o in model.asks.items() if model.payouts.get(k,0)>o["ask"])
     ids.extend([6450,8212,8193,10507,4455,18340,279271])

@@ -37,6 +37,10 @@ C_Item={
         end)
     end
 }
+Enum={TooltipDataLineType={SellPrice=11}}
+C_TooltipInfo={GetItemByID=function(id)
+    return {id=id,lines={{type=22},{type=11,price=cached[id] or G.vendor[id] or 0}}}
+end}
 local function login()
     timers={}
     G={vendor={},verifiedVendor={[1]=11,[2]=0},vendorBuild="71427",hold={},recipes={},items={}}
@@ -133,7 +137,11 @@ for id in pairs(G.vendor) do
     n=n+1
     if G.vendorBuild==build and G.verifiedVendor[id]~=nil then
         saved=saved+1
-        assert(G.sell(id)==G.verifiedVendor[id] and G.savedSell(id)==nil)
+        if G.verifiedVendor[id]==0 then
+            assert(G.sell(id)==0 and G.savedSell(id)==nil)
+        else
+            assert(G.savedSell(id)==G.vendor[id],"positive metadata bypassed the screen")
+        end
     else
         assert(G.savedSell(id)==G.vendor[id])
     end
@@ -144,4 +152,5 @@ local count=lookups
 fullLogin()
 drain()
 assert(lookups==count and not G.vendorState.running)
-print("Full catalog replay passed",n,"catalog entries",saved,"supplied by bundle",count,"simulated calls, zero on reload")
+assert(G.eligibleSell(5530)==nil and G.eligibleSell(4358)==30)
+print("Full catalog replay passed",n,"catalog entries",saved,"with bundle data",count,"simulated calls, zero on reload")
